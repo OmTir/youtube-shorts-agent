@@ -52,23 +52,24 @@ def fail(message: str) -> NoReturn:
 
 
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
-# Default to a small model that fits comfortably on 8 GB RAM and runs fast on CPU.
-# qwen3:8b (5.2 GB) swaps badly on 8 GB and is far too slow. Override with OLLAMA_MODEL.
-OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3:4b")
+# Default to a small, fast, NON-reasoning instruct model. On 8 GB CPU, qwen3 (a reasoning
+# model) emits long thinking traces even with think:false — minutes per call. llama3.2:3b
+# answers directly and fits easily. Override with OLLAMA_MODEL (e.g. qwen3:8b after a GPU upgrade).
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.2:3b")
 
 
 def ollama_generate(prompt: str) -> str:
     """Call the local Ollama HTTP API. num_gpu=0 forces CPU — the Metal backend in this
     Ventura-compatible Ollama build (0.30.10) crashes (GGML_ASSERT(buf_dst), llama.cpp #17869)."""
-    payload = json.dumps(
-        {
-            "model": OLLAMA_MODEL,
-            "prompt": prompt,
-            "stream": False,
-            "think": False,
-            "options": {"num_gpu": 0, "temperature": 0.4},
-        }
-    ).encode()
+    body: dict = {
+        "model": OLLAMA_MODEL,
+        "prompt": prompt,
+        "stream": False,
+        "options": {"num_gpu": 0, "temperature": 0.4},
+    }
+    if OLLAMA_MODEL.startswith("qwen3"):  # reasoning model — try to suppress thinking
+        body["think"] = False
+    payload = json.dumps(body).encode()
     req = urllib.request.Request(
         f"{OLLAMA_HOST}/api/generate",
         data=payload,
