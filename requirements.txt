@@ -1,0 +1,11 @@
+# Core pipeline dependencies (candidates — pin versions when we implement)
+yt-dlp            # download source videos from a YouTube URL
+faster-whisper    # local transcription with word-level timestamps
+anthropic         # LLM-based highlight selection from the transcript
+
+# Dev
+pytest
+ruff
+
+# System tools (NOT pip — install separately):
+#   ffmpeg  -> brew install ffmpeg
