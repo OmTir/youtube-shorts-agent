@@ -9,8 +9,26 @@ detail loads only when needed.
 
 ```
 URL ─▶ download ─▶ transcribe ─▶ select highlights ─▶ cut & reframe ─▶ caption ─▶ output/*.mp4
-       (yt-dlp)    (whisper)      (LLM on transcript)  (ffmpeg, 9:16)   (burn-in)
+       (yt-dlp)    (faster-      (Ollama qwen3:8b     (ffmpeg, 9:16)   (burn-in
+                    whisper,      on transcript)                        subtitles.srt)
+                    base/cpu)
 ```
+
+## Chosen stack (decided 2026-06-18)
+- **Download**: `yt-dlp` → `video.mp4`
+- **Transcribe**: `faster-whisper` `base` model on CPU (int8), word timestamps → `transcript.txt` + `subtitles.srt`
+- **Highlights**: local LLM via **Ollama `qwen3:8b`**, prompted to return START/END/TITLE (free, offline)
+- **Reframe**: ffmpeg center-crop to 9:16 (`crop=ih*9/16:ih`), blurred-pad fallback later
+- **Captions**: burn `subtitles.srt` via ffmpeg `subtitles=` filter
+- **Count/length**: up to 10 clips, 20–60s each
+- Everything runs **locally** — no paid APIs.
+
+## Build phases
+1. **Now — step scripts (flat, testable):** `download.py`, `transcribe.py`, `find_clips.py` at repo root,
+   run one at a time (plan steps 9–11) to validate each stage works end to end.
+2. **Next — unified agent:** consolidate the validated logic into the `src/` package and expose a single
+   `python -m src.cli <url>` (a.k.a. `shorts_agent.py`) that runs the whole pipeline. The `src/` stubs are
+   the destination for that consolidation.
 
 | Stage      | Module             | Input                | Output                                  |
 |------------|--------------------|----------------------|-----------------------------------------|
@@ -29,15 +47,11 @@ Shared data structures live in `src/models.py`.
 - Stages pass explicit file paths + small dataclasses, never hidden state.
 - ffmpeg/yt-dlp run via subprocess with explicit arg lists (see `.claude/rules/video-processing.md`).
 
-## Open decisions (need user input before implementing)
-1. **Transcription**: local `faster-whisper` (free, offline, slower) vs YouTube's own captions
-   (fast, free, lower quality) vs a paid API. → affects deps & accuracy.
-2. **Highlight selection**: LLM (Claude) ranking transcript chunks for "viral-ness" vs a
-   heuristic (keyword/energy/laughter) vs manual timestamps. → core quality lever.
-3. **Reframe**: static center-crop vs speaker/face-tracking crop (heavier). 
-4. **Captions**: style (word-by-word karaoke vs sentence blocks), font, position.
-5. **Clip count & length**: how many shorts per video, target duration (e.g. 15–60s).
-6. **Output**: just the mp4s, or also titles/descriptions/hashtags per clip?
+## Refinements still open (revisit during phase 2)
+- Reframe: add speaker/face-tracking crop (vs current static center-crop).
+- Captions: word-by-word "karaoke" styling, font, and position polish.
+- Output extras: auto-generate titles/descriptions/hashtags per clip.
+- Highlight prompt tuning + parsing START/END/TITLE robustly into `Segment`s.
 
 ## System prerequisites
 - `ffmpeg` + `ffprobe` (`brew install ffmpeg`)

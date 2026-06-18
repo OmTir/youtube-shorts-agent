@@ -1,11 +1,14 @@
-# Core pipeline dependencies (candidates — pin versions when we implement)
+# Core pipeline dependencies
 yt-dlp            # download source videos from a YouTube URL
-faster-whisper    # local transcription with word-level timestamps
-anthropic         # LLM-based highlight selection from the transcript
+faster-whisper    # local transcription with word-level timestamps (needs ffmpeg libs to build PyAV)
+openai            # OpenAI-compatible client (usable against Ollama's local endpoint)
+pandas            # tabular handling of clip/segment data
 
-# Dev
+# Dev tooling
 pytest
 ruff
 
-# System tools (NOT pip — install separately):
-#   ffmpeg  -> brew install ffmpeg
+# NOT pip-installed — install separately:
+#   ffmpeg  -> brew install ffmpeg      (also provides libav* that PyAV/faster-whisper build against)
+#   ollama  -> brew install ollama      (local LLM runtime)
+#   model   -> ollama pull qwen3:8b     (highlight-selection LLM)
