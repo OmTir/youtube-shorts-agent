@@ -134,17 +134,37 @@ def download(url: str, outdir: Path) -> tuple[Path, str]:
                 }
             )
 
-    opts = {
-        "format": "bv*[ext=mp4][height<=1080]+ba[ext=m4a]/b[ext=mp4]/b",
+    base_opts = {
+        "format": "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b",
         "merge_output_format": "mp4",
         "outtmpl": str(outdir / "source.%(ext)s"),
         "progress_hooks": [hook],
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "retries": 5,
+        "fragment_retries": 5,
+        "concurrent_fragment_downloads": 1,
     }
-    with YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+    # YouTube sometimes 403s the default client's media URLs; retry with alternate clients.
+    client_attempts = [None, ["android"], ["ios"], ["tv"]]
+    last_error: Exception | None = None
+    info = None
+    for clients in client_attempts:
+        opts = dict(base_opts)
+        if clients:
+            opts["extractor_args"] = {"youtube": {"player_client": clients}}
+        try:
+            with YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+            last_error = None
+            break
+        except Exception as exc:  # noqa: BLE001 - try the next client on download failure
+            last_error = exc
+            for leftover in outdir.glob("source.*"):
+                leftover.unlink(missing_ok=True)
+    if last_error is not None and info is None:
+        fail(f"DownloadError: {last_error}")
 
     target = outdir / "source.mp4"
     if not target.exists():
@@ -185,47 +205,88 @@ def transcribe(video: Path) -> list[Seg]:
 # --------------------------------------------------------------------------- #
 # Stage 3 — highlight selection (local LLM)
 # --------------------------------------------------------------------------- #
-PROMPT_TEMPLATE = """You analyze a timestamped transcript and select the best YouTube Shorts.
+PROMPT_TEMPLATE = """You are given a timestamped transcript of a video. Choose the {max_clips} best \
+moments to turn into short vertical clips. Each clip should be a self-contained, interesting moment, \
+ideally 20-60 seconds long, using start/end times (in seconds) that come from the transcript.
 
-Find up to {max_clips} clips. Each must be 20-60 seconds, have a strong hook, contain a
-complete thought (never cut mid-idea), and be educational or entertaining.
-
-Use ONLY timestamps (in seconds) that appear in the transcript. For each clip output EXACTLY:
+Respond with ONLY the clips and nothing else. Use EXACTLY this format, one block per clip:
 
 START: <seconds>
 END: <seconds>
 TITLE: <short catchy title>
 
+Example:
+START: 12
+END: 48
+TITLE: The big reveal
+
 Transcript:
 {transcript}
 """
 
-CLIP_RE = re.compile(
-    r"START:\s*([0-9:.]+)\s*\n\s*END:\s*([0-9:.]+)\s*\n\s*TITLE:\s*([^\n]+)", re.IGNORECASE
-)
+_START_RE = re.compile(r"start\b[\s:=]*([0-9]+(?::[0-9]{1,2}){0,2}(?:\.[0-9]+)?)", re.IGNORECASE)
+_END_RE = re.compile(r"end\b[\s:=]*([0-9]+(?::[0-9]{1,2}){0,2}(?:\.[0-9]+)?)", re.IGNORECASE)
+_TITLE_RE = re.compile(r"title\b[\s:=]*(.+)", re.IGNORECASE)
 
 
 def parse_clips(text: str) -> list[tuple[float, float, str]]:
+    """Tolerant parser: split on each 'START', then pull end/title from that block."""
     clips: list[tuple[float, float, str]] = []
-    for m in CLIP_RE.finditer(text):
-        start = parse_time(m.group(1))
-        end = parse_time(m.group(2))
-        title = m.group(3).strip().strip("*\"'")
+    blocks = re.split(r"(?i)(?=start\b[\s:=])", text)
+    for block in blocks:
+        sm, em = _START_RE.search(block), _END_RE.search(block)
+        if not sm or not em:
+            continue
+        start, end = parse_time(sm.group(1)), parse_time(em.group(1))
         if start is None or end is None or end <= start:
             continue
+        tm = _TITLE_RE.search(block)
+        title = (tm.group(1).strip().strip("*\"'`").splitlines()[0][:80] if tm else "Clip") or "Clip"
         clips.append((start, end, title))
     return clips
 
 
+def heuristic_clips(
+    segs: list[Seg], max_clips: int, target: float = 35.0, min_len: float = 12.0
+) -> list[tuple[float, float, str]]:
+    """Fallback when the LLM output is unusable: chunk the transcript into ~target-second clips."""
+    clips: list[tuple[float, float, str]] = []
+    cur_start: float | None = None
+    cur_text = ""
+    for s in segs:
+        if cur_start is None:
+            cur_start = s.start
+        cur_text = f"{cur_text} {s.text}".strip()
+        if s.end - cur_start >= target:
+            title = " ".join(cur_text.split()[:7])[:80] or "Highlight"
+            clips.append((cur_start, s.end, title))
+            cur_start, cur_text = None, ""
+            if len(clips) >= max_clips:
+                break
+    if cur_start is not None and len(clips) < max_clips and segs and segs[-1].end - cur_start >= min_len:
+        title = " ".join(cur_text.split()[:7])[:80] or "Highlight"
+        clips.append((cur_start, segs[-1].end, title))
+    return clips[:max_clips]
+
+
 def select_highlights(segs: list[Seg], max_clips: int) -> list[tuple[float, float, str]]:
-    emit({"type": "progress", "stage": "highlights", "label": "Analyzing transcript (qwen3:8b)", "pct": 58})
+    emit({"type": "progress", "stage": "highlights", "label": f"Analyzing transcript ({OLLAMA_MODEL})", "pct": 58})
     transcript = "\n".join(f"{s.start:.1f}-{s.end:.1f}: {s.text}" for s in segs)
     prompt = PROMPT_TEMPLATE.format(max_clips=max_clips, transcript=transcript)
 
-    response = ollama_generate(prompt)
-    clips = parse_clips(response)[:max_clips]
+    clips = parse_clips(ollama_generate(prompt))[:max_clips]
+
+    # Clamp to the transcript's bounds and drop degenerate clips.
+    vid_end = segs[-1].end if segs else None
+    if vid_end is not None:
+        clips = [(max(0.0, s), min(e, vid_end), t) for s, e, t in clips if s < vid_end]
+    clips = [(s, e, t) for s, e, t in clips if e - s >= 3.0]
+
     if not clips:
-        fail("The model did not return any usable clips from the transcript.")
+        emit({"type": "log", "message": "Model output unusable — falling back to automatic segmentation."})
+        clips = heuristic_clips(segs, max_clips)
+    if not clips:
+        fail("Could not determine any clips from the transcript.")
     emit(
         {
             "type": "progress",
