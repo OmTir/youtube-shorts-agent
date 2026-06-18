@@ -34,10 +34,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NoReturn
 
+import pipeline_db
+
+_RECORDER: "pipeline_db.Recorder | None" = None
+
 
 def emit(obj: dict) -> None:
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
+    if _RECORDER is not None:
+        _RECORDER.handle(obj)
 
 
 def fail(message: str) -> NoReturn:
@@ -46,7 +52,9 @@ def fail(message: str) -> NoReturn:
 
 
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
-OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3:8b")
+# Default to a small model that fits comfortably on 8 GB RAM and runs fast on CPU.
+# qwen3:8b (5.2 GB) swaps badly on 8 GB and is far too slow. Override with OLLAMA_MODEL.
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3:4b")
 
 
 def ollama_generate(prompt: str) -> str:
@@ -421,6 +429,7 @@ def main() -> None:
     ap.add_argument("url")
     ap.add_argument("--max-clips", type=int, default=5)
     ap.add_argument("--out", default="output")
+    ap.add_argument("--source", default="cli", choices=["cli", "web"])
     args = ap.parse_args()
 
     job = f"job-{uuid.uuid4().hex[:8]}"
@@ -428,9 +437,19 @@ def main() -> None:
     outdir.mkdir(parents=True, exist_ok=True)
     emit({"type": "job", "id": job})
 
+    global _RECORDER
+    _RECORDER = pipeline_db.Recorder(
+        job_key=job,
+        url=args.url,
+        max_clips=args.max_clips,
+        source=args.source,
+        model=OLLAMA_MODEL,
+    )
+
     try:
         emit({"type": "progress", "stage": "download", "label": "Starting", "pct": 2})
-        source, _title = download(args.url, outdir)
+        source, title = download(args.url, outdir)
+        _RECORDER.set_video(title, str(source))
         segs = transcribe(source)
         if not segs:
             fail("Transcription produced no text.")
@@ -443,6 +462,8 @@ def main() -> None:
         raise
     except Exception as exc:  # noqa: BLE001 - surface any failure to the UI
         fail(f"{type(exc).__name__}: {exc}")
+    finally:
+        _RECORDER.close()
 
 
 if __name__ == "__main__":

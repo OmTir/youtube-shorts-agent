@@ -3,6 +3,8 @@ yt-dlp            # download source videos from a YouTube URL
 faster-whisper    # local transcription with word-level timestamps (needs ffmpeg libs to build PyAV)
 openai            # OpenAI-compatible client (usable against Ollama's local endpoint)
 pandas            # tabular handling of clip/segment data
+pillow            # render caption PNGs (ffmpeg here has no libass/drawtext)
+psycopg[binary]   # PostgreSQL recording of jobs/clips/errors for tracking & analytics
 
 # Dev tooling
 pytest

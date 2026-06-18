@@ -39,7 +39,7 @@ export async function GET(req: Request): Promise<Response> {
 
       const child = spawn(
         python,
-        [script, url, "--max-clips", String(maxClips), "--out", "output"],
+        [script, url, "--max-clips", String(maxClips), "--out", "output", "--source", "web"],
         { cwd: repoRoot },
       );
 
