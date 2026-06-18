@@ -1,0 +1,503 @@
+"use client";
+
+import { useCallback, useMemo, useRef, useState } from "react";
+
+/* ----------------------------- Types ----------------------------- */
+
+type Stage = "download" | "transcribe" | "highlights" | "render";
+
+type StageStatus = "pending" | "active" | "done";
+
+interface Clip {
+  index: number;
+  title: string;
+  file: string;
+  url: string;
+  duration: number;
+}
+
+type SSEMessage =
+  | { type: "job"; id: string }
+  | { type: "progress"; stage: Stage; label: string; pct: number }
+  | { type: "log"; message: string }
+  | {
+      type: "clip";
+      index: number;
+      title: string;
+      file: string;
+      url: string;
+      duration: number;
+    }
+  | { type: "done"; count: number }
+  | { type: "error"; message: string };
+
+/* --------------------------- Constants ---------------------------- */
+
+const STAGES: { key: Stage; label: string }[] = [
+  { key: "download", label: "Download" },
+  { key: "transcribe", label: "Transcribe" },
+  { key: "highlights", label: "Find highlights" },
+  { key: "render", label: "Render clips" },
+];
+
+const MAX_CLIP_OPTIONS = [3, 5, 8, 10];
+
+/* ---------------------------- Helpers ----------------------------- */
+
+function looksLikeUrl(value: string): boolean {
+  const v = value.trim();
+  if (!v) return false;
+  try {
+    const u = new URL(v.includes("://") ? v : `https://${v}`);
+    return !!u.hostname && u.hostname.includes(".");
+  } catch {
+    return false;
+  }
+}
+
+function formatDuration(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${r.toString().padStart(2, "0")}`;
+}
+
+/* ----------------------------- Icons ------------------------------ */
+
+function LinkIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="20"
+      height="20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M10 13a5 5 0 0 0 7.07 0l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+      <path d="M14 11a5 5 0 0 0-7.07 0l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+    </svg>
+  );
+}
+
+function CheckIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="16"
+      height="16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M20 6 9 17l-5-5" />
+    </svg>
+  );
+}
+
+function SparkIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="20"
+      height="20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M12 3v4M12 17v4M3 12h4M17 12h4M5.6 5.6l2.8 2.8M15.6 15.6l2.8 2.8M18.4 5.6l-2.8 2.8M8.4 15.6l-2.8 2.8" />
+    </svg>
+  );
+}
+
+function DownloadIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="16"
+      height="16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M12 3v12M7 11l5 5 5-5M5 21h14" />
+    </svg>
+  );
+}
+
+function AlertIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="18"
+      height="18"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M12 9v4M12 17h.01" />
+      <path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" />
+    </svg>
+  );
+}
+
+/* --------------------------- Component ---------------------------- */
+
+export default function Home() {
+  const [url, setUrl] = useState("");
+  const [maxClips, setMaxClips] = useState(5);
+
+  const [isRunning, setIsRunning] = useState(false);
+  const [jobId, setJobId] = useState<string | null>(null);
+  const [pct, setPct] = useState(0);
+  const [statusLabel, setStatusLabel] = useState("");
+  const [activeStage, setActiveStage] = useState<Stage | null>(null);
+  const [completedStages, setCompletedStages] = useState<Set<Stage>>(
+    new Set()
+  );
+  const [clips, setClips] = useState<Clip[]>([]);
+  const [error, setError] = useState<string | null>(null);
+
+  const esRef = useRef<EventSource | null>(null);
+  const finishedRef = useRef(false);
+
+  const urlValid = useMemo(() => looksLikeUrl(url), [url]);
+  const canSubmit = urlValid && !isRunning;
+
+  const stageStatus = useCallback(
+    (stage: Stage): StageStatus => {
+      if (completedStages.has(stage)) return "done";
+      if (activeStage === stage) return "active";
+      return "pending";
+    },
+    [completedStages, activeStage]
+  );
+
+  const stopStream = useCallback(() => {
+    if (esRef.current) {
+      esRef.current.close();
+      esRef.current = null;
+    }
+    setIsRunning(false);
+  }, []);
+
+  const handleSubmit = useCallback(
+    (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!canSubmit) return;
+
+      // Reset previous run state.
+      if (esRef.current) {
+        esRef.current.close();
+        esRef.current = null;
+      }
+      finishedRef.current = false;
+      setError(null);
+      setClips([]);
+      setPct(0);
+      setStatusLabel("Starting…");
+      setActiveStage(null);
+      setCompletedStages(new Set());
+      setJobId(null);
+      setIsRunning(true);
+
+      const es = new EventSource(
+        `/api/generate?url=${encodeURIComponent(url)}&maxClips=${maxClips}`
+      );
+      esRef.current = es;
+
+      es.onmessage = (event: MessageEvent) => {
+        let msg: SSEMessage;
+        try {
+          msg = JSON.parse(event.data) as SSEMessage;
+        } catch {
+          return;
+        }
+
+        switch (msg.type) {
+          case "job":
+            setJobId(msg.id);
+            break;
+
+          case "progress": {
+            setPct(Math.max(0, Math.min(100, msg.pct)));
+            setStatusLabel(msg.label);
+            setActiveStage(msg.stage);
+            // Mark all earlier stages complete once we advance.
+            setCompletedStages((prev) => {
+              const next = new Set(prev);
+              const idx = STAGES.findIndex((s) => s.key === msg.stage);
+              for (let i = 0; i < idx; i++) next.add(STAGES[i].key);
+              return next;
+            });
+            break;
+          }
+
+          case "log":
+            setStatusLabel(msg.message);
+            break;
+
+          case "clip":
+            setClips((prev) => {
+              if (prev.some((c) => c.index === msg.index)) return prev;
+              const next = [
+                ...prev,
+                {
+                  index: msg.index,
+                  title: msg.title,
+                  file: msg.file,
+                  url: msg.url,
+                  duration: msg.duration,
+                },
+              ];
+              next.sort((a, b) => a.index - b.index);
+              return next;
+            });
+            break;
+
+          case "done":
+            finishedRef.current = true;
+            setPct(100);
+            setActiveStage(null);
+            setCompletedStages(new Set(STAGES.map((s) => s.key)));
+            setStatusLabel(
+              `Done — forged ${msg.count} clip${msg.count === 1 ? "" : "s"}.`
+            );
+            stopStream();
+            break;
+
+          case "error":
+            finishedRef.current = true;
+            setError(msg.message);
+            stopStream();
+            break;
+        }
+      };
+
+      es.onerror = () => {
+        // A normal stream close after "done" also fires onerror — ignore it.
+        if (finishedRef.current) return;
+        setError("Connection to the generator was lost. Please try again.");
+        stopStream();
+      };
+    },
+    [canSubmit, url, maxClips, stopStream]
+  );
+
+  const stepClips = (delta: number) => {
+    setMaxClips((prev) => {
+      const idx = MAX_CLIP_OPTIONS.indexOf(prev);
+      const nextIdx = Math.min(
+        MAX_CLIP_OPTIONS.length - 1,
+        Math.max(0, idx + delta)
+      );
+      return MAX_CLIP_OPTIONS[nextIdx];
+    });
+  };
+
+  return (
+    <main className="page">
+      <header className="topbar">
+        <div className="brand">
+          <span className="brand-mark">
+            <SparkIcon />
+          </span>
+          <span className="brand-name">ShortsForge</span>
+        </div>
+        <span className="pill">
+          <span className="pill-dot" /> 100% local
+        </span>
+      </header>
+
+      <section className="hero">
+        <span className="eyebrow">YouTube → vertical clips</span>
+        <h1 className="hero-title">
+          Turn long videos into
+          <span className="grad-text"> viral shorts</span>
+        </h1>
+        <p className="hero-sub">
+          Paste a link and ShortsForge finds the best moments, then renders
+          ready-to-post 9:16 clips — all on your machine. No uploads, no cloud,
+          no limits.
+        </p>
+
+        {/* Forge form */}
+        <form className="forge card" onSubmit={handleSubmit}>
+          <div className="forge-row">
+            <div
+              className={`input-wrap ${
+                url && !urlValid ? "input-invalid" : ""
+              }`}
+            >
+              <span className="input-icon">
+                <LinkIcon />
+              </span>
+              <input
+                type="text"
+                inputMode="url"
+                placeholder="https://www.youtube.com/watch?v=…"
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+                disabled={isRunning}
+                aria-label="YouTube video URL"
+                spellCheck={false}
+                autoComplete="off"
+              />
+            </div>
+
+            <div className="stepper" aria-label="Maximum clips">
+              <button
+                type="button"
+                className="stepper-btn"
+                onClick={() => stepClips(-1)}
+                disabled={isRunning || maxClips === MAX_CLIP_OPTIONS[0]}
+                aria-label="Fewer clips"
+              >
+                −
+              </button>
+              <div className="stepper-value">
+                <span className="stepper-num">{maxClips}</span>
+                <span className="stepper-label">clips</span>
+              </div>
+              <button
+                type="button"
+                className="stepper-btn"
+                onClick={() => stepClips(1)}
+                disabled={
+                  isRunning ||
+                  maxClips === MAX_CLIP_OPTIONS[MAX_CLIP_OPTIONS.length - 1]
+                }
+                aria-label="More clips"
+              >
+                +
+              </button>
+            </div>
+          </div>
+
+          <button type="submit" className="generate-btn" disabled={!canSubmit}>
+            {isRunning ? (
+              <>
+                <span className="spinner" /> Forging shorts…
+              </>
+            ) : (
+              <>
+                <SparkIcon /> Generate Shorts
+              </>
+            )}
+          </button>
+
+          {url && !urlValid && (
+            <p className="hint hint-warn">Enter a valid video URL.</p>
+          )}
+        </form>
+      </section>
+
+      {/* Error */}
+      {error && (
+        <section className="error card" role="alert">
+          <span className="error-icon">
+            <AlertIcon />
+          </span>
+          <div>
+            <strong>Something went wrong</strong>
+            <p>{error}</p>
+          </div>
+        </section>
+      )}
+
+      {/* Progress */}
+      {(isRunning || (pct > 0 && !error)) && (
+        <section className="progress card" aria-live="polite">
+          <div className="stepper-track">
+            {STAGES.map((s, i) => {
+              const status = stageStatus(s.key);
+              return (
+                <div key={s.key} className={`step step-${status}`}>
+                  <div className="step-node">
+                    {status === "done" ? (
+                      <CheckIcon />
+                    ) : (
+                      <span className="step-num">{i + 1}</span>
+                    )}
+                  </div>
+                  <span className="step-label">{s.label}</span>
+                  {i < STAGES.length - 1 && <span className="step-line" />}
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="bar">
+            <div
+              className="bar-fill"
+              style={{ width: `${pct}%` }}
+              role="progressbar"
+              aria-valuenow={Math.round(pct)}
+              aria-valuemin={0}
+              aria-valuemax={100}
+            />
+          </div>
+
+          <div className="status-line">
+            <span className="status-pct">{Math.round(pct)}%</span>
+            <span className="status-text">{statusLabel || "Working…"}</span>
+            {jobId && <span className="status-job">job {jobId}</span>}
+          </div>
+        </section>
+      )}
+
+      {/* Results */}
+      {clips.length > 0 && (
+        <section className="results">
+          <div className="results-head">
+            <h2>Your shorts</h2>
+            <span className="results-count">{clips.length} ready</span>
+          </div>
+          <div className="grid">
+            {clips.map((clip) => (
+              <article key={clip.index} className="clip card">
+                <div className="clip-video">
+                  <video src={clip.url} controls playsInline preload="metadata" />
+                  <span className="duration-badge">
+                    {formatDuration(clip.duration)}
+                  </span>
+                </div>
+                <div className="clip-body">
+                  <h3 className="clip-title" title={clip.title}>
+                    {clip.title}
+                  </h3>
+                  <a
+                    className="download-btn"
+                    href={clip.url}
+                    download
+                  >
+                    <DownloadIcon /> Download
+                  </a>
+                </div>
+              </article>
+            ))}
+          </div>
+        </section>
+      )}
+
+      <footer className="footer">
+        <span>ShortsForge — forge runs locally on your machine.</span>
+      </footer>
+    </main>
+  );
+}

@@ -17,10 +17,21 @@ pip install -r requirements.txt
 brew install ffmpeg          # system dependency (ffmpeg + ffprobe)
 ```
 
-## Usage (target interface)
+## Usage
+
+**Web UI (recommended):** a local Next.js app — paste a URL, watch live progress, download clips.
 ```bash
+~/.local/bin/ollama serve          # start the local LLM server (separate terminal)
+cd web && npm install && npm run dev    # -> http://localhost:3000
+```
+See [web/README.md](web/README.md). The app streams progress from `pipeline_web.py` via Server-Sent Events.
+
+**CLI (target interface, being consolidated):**
+```bash
+python pipeline_web.py "https://www.youtube.com/watch?v=..." --max-clips 5   # emits JSON progress
+# or the planned unified entrypoint:
 python -m src.cli "https://www.youtube.com/watch?v=..." --max-clips 5
-# finished clips land in output/
+# finished clips land in output/<job-id>/
 ```
 
 ## Project layout
