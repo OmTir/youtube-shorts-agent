@@ -22,11 +22,13 @@ Emitted JSON line types (one per line, flushed):
 from __future__ import annotations
 
 import argparse
+import functools
 import json
+import os
 import re
-import shutil
 import subprocess
 import sys
+import urllib.request
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,14 +45,36 @@ def fail(message: str) -> NoReturn:
     sys.exit(1)
 
 
-def ollama_bin() -> str:
-    for c in (Path.home() / ".local/bin/ollama", Path("/usr/local/bin/ollama")):
-        if c.exists():
-            return str(c)
-    found = shutil.which("ollama")
-    if found:
-        return found
-    fail("Ollama binary not found (expected ~/.local/bin/ollama).")
+OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3:8b")
+
+
+def ollama_generate(prompt: str) -> str:
+    """Call the local Ollama HTTP API. num_gpu=0 forces CPU — the Metal backend in this
+    Ventura-compatible Ollama build (0.30.10) crashes (GGML_ASSERT(buf_dst), llama.cpp #17869)."""
+    payload = json.dumps(
+        {
+            "model": OLLAMA_MODEL,
+            "prompt": prompt,
+            "stream": False,
+            "think": False,
+            "options": {"num_gpu": 0, "temperature": 0.4},
+        }
+    ).encode()
+    req = urllib.request.Request(
+        f"{OLLAMA_HOST}/api/generate",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=1800) as resp:
+            data = json.loads(resp.read())
+    except Exception as exc:  # noqa: BLE001
+        fail(f"Could not reach Ollama at {OLLAMA_HOST} ({exc}). Is `ollama serve` running?")
+    if data.get("error"):
+        fail(f"Ollama error: {data['error']}")
+    text = data.get("response", "")
+    return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)  # strip any reasoning
 
 
 @dataclass
@@ -189,16 +213,8 @@ def select_highlights(segs: list[Seg], max_clips: int) -> list[tuple[float, floa
     transcript = "\n".join(f"{s.start:.1f}-{s.end:.1f}: {s.text}" for s in segs)
     prompt = PROMPT_TEMPLATE.format(max_clips=max_clips, transcript=transcript)
 
-    result = subprocess.run(
-        [ollama_bin(), "run", "qwen3:8b", "--hidethinking"],
-        input=prompt,
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        fail(f"Ollama failed: {result.stderr[:400]}")
-
-    clips = parse_clips(result.stdout)[:max_clips]
+    response = ollama_generate(prompt)
+    clips = parse_clips(response)[:max_clips]
     if not clips:
         fail("The model did not return any usable clips from the transcript.")
     emit(
@@ -219,6 +235,32 @@ CAPTION_STYLE = (
     "FontName=Helvetica,Fontsize=15,Bold=1,PrimaryColour=&H00FFFFFF,"
     "OutlineColour=&HC0000000,BorderStyle=1,Outline=2,Shadow=0,Alignment=2,MarginV=70"
 )
+BASE_VF = "crop=ih*9/16:ih,scale=1080:1920,setsar=1"
+
+
+@functools.lru_cache(maxsize=1)
+def captions_supported() -> bool:
+    """True only if this ffmpeg build has the libass `subtitles` filter."""
+    try:
+        out = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-filters"], capture_output=True, text=True
+        )
+        return " subtitles " in out.stdout
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def run_ffmpeg(source: Path, start: float, dur: float, vf: str, out: Path, cwd: Path):
+    cmd = [
+        "ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+        "-ss", f"{start:.3f}", "-i", str(source.resolve()),
+        "-t", f"{dur:.3f}",
+        "-vf", vf,
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+        out.name,
+    ]
+    return subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
 
 
 def write_clip_srt(segs: list[Seg], start: float, end: float, path: Path) -> bool:
@@ -239,6 +281,76 @@ def write_clip_srt(segs: list[Seg], start: float, end: float, path: Path) -> boo
     return True
 
 
+@functools.lru_cache(maxsize=1)
+def overlay_captions_available() -> bool:
+    try:
+        import captions_overlay  # noqa: F401
+
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def clip_caption_lines(
+    segs: list[Seg], start: float, end: float, dur: float
+) -> list[tuple[str, float, float]]:
+    """Subtitle lines overlapping [start, end], with times relative to the clip start."""
+    lines: list[tuple[str, float, float]] = []
+    for s in segs:
+        if s.end <= start or s.start >= end or not s.text:
+            continue
+        cs = max(0.0, s.start - start)
+        ce = min(dur, s.end - start)
+        if ce > cs:
+            lines.append((s.text, cs, ce))
+    return lines
+
+
+def render_with_overlays(
+    source: Path,
+    start: float,
+    dur: float,
+    lines: list[tuple[str, float, float]],
+    out: Path,
+    cwd: Path,
+    prefix: str,
+) -> bool:
+    """Burn captions via Pillow-rendered PNGs composited with ffmpeg's overlay filter."""
+    from captions_overlay import build_caption_overlays
+
+    overlays = build_caption_overlays(lines, cwd, prefix)
+    if not overlays:
+        return False
+
+    cmd = [
+        "ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+        "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", str(source.resolve()),
+    ]
+    for ov in overlays:
+        cmd += ["-loop", "1", "-i", ov.name]
+
+    fc = f"[0:v]{BASE_VF}[v0];"
+    prev = "v0"
+    for idx, ov in enumerate(overlays, start=1):
+        nxt = f"v{idx}"
+        fc += (
+            f"[{prev}][{idx}:v]overlay=0:{ov.y}:"
+            f"enable='between(t,{ov.start:.2f},{ov.end:.2f})'[{nxt}];"
+        )
+        prev = nxt
+    fc = fc.rstrip(";")
+
+    cmd += [
+        "-filter_complex", fc, "-map", f"[{prev}]", "-map", "0:a?",
+        "-t", f"{dur:.3f}",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+        out.name,
+    ]
+    proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
+    return proc.returncode == 0 and out.exists()
+
+
 def render(
     source: Path,
     segs: list[Seg],
@@ -247,6 +359,15 @@ def render(
 ) -> int:
     n = len(clips)
     made = 0
+    if captions_supported():
+        caps_mode = "libass"
+    elif overlay_captions_available():
+        caps_mode = "overlay"
+    else:
+        caps_mode = "none"
+    if caps_mode == "none":
+        emit({"type": "log", "message": "No caption renderer available — clips will have no captions."})
+
     for i, (start, end, title) in enumerate(clips, start=1):
         base = 65 + (i - 1) / n * 34
         emit(
@@ -258,26 +379,27 @@ def render(
             }
         )
 
-        srt_path = outdir / f"clip-{i}.srt"
-        has_caps = write_clip_srt(segs, start, end, srt_path)
-
-        vf = "crop=ih*9/16:ih,scale=1080:1920,setsar=1"
-        if has_caps:
-            vf += f",subtitles={srt_path.name}:force_style='{CAPTION_STYLE}'"
-
         out = outdir / f"clip-{i}.mp4"
-        cmd = [
-            "ffmpeg", "-nostdin", "-loglevel", "error", "-y",
-            "-ss", f"{start:.3f}", "-i", str(source.resolve()),
-            "-t", f"{end - start:.3f}",
-            "-vf", vf,
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-            "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
-            out.name,
-        ]
-        proc = subprocess.run(cmd, cwd=str(outdir), capture_output=True, text=True)
-        if proc.returncode != 0 or not out.exists():
-            emit({"type": "log", "message": f"Clip {i} failed: {proc.stderr[:200]}"})
+        dur = end - start
+        lines = clip_caption_lines(segs, start, end, dur)
+
+        # Try the captioned render for this mode; always fall back to a plain reframe.
+        ok = False
+        if caps_mode == "overlay" and lines:
+            ok = render_with_overlays(source, start, dur, lines, out, outdir, f"clip-{i}")
+        elif caps_mode == "libass" and lines:
+            srt_path = outdir / f"clip-{i}.srt"
+            if write_clip_srt(segs, start, end, srt_path):
+                vf = f"{BASE_VF},subtitles={srt_path.name}:force_style='{CAPTION_STYLE}'"
+                proc = run_ffmpeg(source, start, dur, vf, out, outdir)
+                ok = proc.returncode == 0 and out.exists()
+
+        if not ok:
+            proc = run_ffmpeg(source, start, dur, BASE_VF, out, outdir)
+            ok = proc.returncode == 0 and out.exists()
+
+        if not ok:
+            emit({"type": "log", "message": f"Clip {i} failed to render: {proc.stderr[:200]}"})
             continue
 
         made += 1
