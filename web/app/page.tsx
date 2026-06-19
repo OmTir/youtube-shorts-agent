@@ -203,7 +203,6 @@ export default function Home() {
   const [lang, setLang] = useState("en");
   const [maxClips, setMaxClips] = useState(5);
   const [transcript, setTranscript] = useState(true);
-  const [headline, setHeadline] = useState(true);
 
   const STAGES = mode === "create" ? CREATE_STAGES : CLIP_STAGES;
 
@@ -275,7 +274,7 @@ export default function Home() {
           ? `/api/generate?mode=create&topic=${encodeURIComponent(topic)}&lang=${lang}`
           : `/api/generate?url=${encodeURIComponent(url)}&maxClips=${maxClips}&transcript=${
               transcript ? 1 : 0
-            }&headline=${headline ? 1 : 0}`;
+            }`;
       const es = new EventSource(endpoint);
       esRef.current = es;
 
@@ -355,7 +354,7 @@ export default function Home() {
         stopStream();
       };
     },
-    [canSubmit, mode, url, topic, lang, maxClips, transcript, headline, STAGES, stopStream]
+    [canSubmit, mode, url, topic, lang, maxClips, transcript, STAGES, stopStream]
   );
 
   const stepClips = (delta: number) => {
@@ -524,26 +523,6 @@ export default function Home() {
             </span>
           </label>
 
-          <label className={`toggle-row ${headline ? "is-on" : ""}`}>
-            <input
-              type="checkbox"
-              className="toggle-input"
-              checked={headline}
-              onChange={(e) => setHeadline(e.target.checked)}
-              disabled={isRunning}
-            />
-            <span className="toggle-box" aria-hidden="true">
-              {headline && <CheckIcon />}
-            </span>
-            <span className="toggle-text">
-              <span className="toggle-title">Catchy headline on video</span>
-              <span className="toggle-hint">
-                {headline
-                  ? "Burns the AI title as a big hook across the top of each clip."
-                  : "Off — no title text baked onto the video."}
-              </span>
-            </span>
-          </label>
           </>
           )}
 

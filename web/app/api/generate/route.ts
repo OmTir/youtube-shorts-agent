@@ -14,7 +14,6 @@ export async function GET(req: Request): Promise<Response> {
   const lang = ["en", "hi", "ar"].includes(langParam) ? langParam : "en";
   const maxClips = parseInt(searchParams.get("maxClips") ?? "5", 10) || 5;
   const wantTranscript = searchParams.get("transcript") !== "0";
-  const wantHeadline = searchParams.get("headline") !== "0";
 
   if (mode === "clip" && !url) {
     return new Response("Missing 'url' query parameter", { status: 400 });
@@ -39,7 +38,7 @@ export async function GET(req: Request): Promise<Response> {
           "--source",
           "web",
           wantTranscript ? "--transcript" : "--no-transcript",
-          wantHeadline ? "--headline" : "--no-headline",
+          "--no-headline",
         ];
 
   const encoder = new TextEncoder();
