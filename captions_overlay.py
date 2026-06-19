@@ -96,35 +96,86 @@ def _render_png(text: str, path: Path) -> int:
     return height
 
 
-HEADLINE_FONT_SIZE = 74
-HEADLINE_TOP = 120          # px from the top of the 1080x1920 frame
-HEADLINE_STROKE = 8
+HEADLINE_TOP = 120                      # px from the top of the 1080x1920 frame
+HEADLINE_MAX_LINES = 2
+HEADLINE_MAX_W = VIDEO_W - 90
+HEADLINE_SIZES = (78, 70, 62, 54, 46, 40)
+HEADLINE_WHITE = (255, 255, 255, 255)
+HEADLINE_COLORS = [(255, 214, 10, 255), (34, 211, 238, 255)]  # yellow, cyan accents
+HEADLINE_STOPWORDS = {
+    "the", "a", "an", "of", "to", "in", "on", "for", "and", "or", "with", "most",
+    "top", "best", "my", "your", "this", "that", "is", "are", "it", "vs", "at",
+    "by", "from", "how", "why", "what", "you", "we", "they", "his", "her",
+}
+
+
+def _pick_highlight_indices(words: list[str]) -> set[int]:
+    """Pick up to two content words (longest, non-stopword) to colour-highlight."""
+    cands = [
+        (i, w) for i, w in enumerate(words)
+        if w.strip("!?.,:;").lower() not in HEADLINE_STOPWORDS and len(w.strip("!?.,:;")) >= 3
+    ]
+    cands.sort(key=lambda t: len(t[1]), reverse=True)
+    return {i for i, _ in cands[:2]}
+
+
+def _layout_headline(words: list[str]):
+    """Choose the largest font that wraps the words into at most HEADLINE_MAX_LINES lines.
+    Returns (font, space_width, lines) where each line is a list of (index, word, word_width)."""
+    measure = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    font = _load_font(HEADLINE_SIZES[-1])
+    lines: list[list[tuple[int, str, float]]] = []
+    space = 0.0
+    for size in HEADLINE_SIZES:
+        font = _load_font(size)
+        space = measure.textlength(" ", font=font)
+        lines = []
+        cur: list[tuple[int, str, float]] = []
+        cur_w = 0.0
+        for i, w in enumerate(words):
+            ww = measure.textlength(w, font=font)
+            new_w = ww if not cur else cur_w + space + ww
+            if cur and new_w > HEADLINE_MAX_W:
+                lines.append(cur)
+                cur, cur_w = [(i, w, ww)], ww
+            else:
+                cur.append((i, w, ww))
+                cur_w = new_w
+        if cur:
+            lines.append(cur)
+        if len(lines) <= HEADLINE_MAX_LINES:
+            return font, space, lines
+    return font, space, lines[:HEADLINE_MAX_LINES]  # didn't fit even at smallest
 
 
 def _render_headline_png(text: str, path: Path) -> int:
-    """Render a big, bold, uppercase hook title (centered, white w/ heavy black stroke)."""
-    font = _load_font(HEADLINE_FONT_SIZE)
-    measure = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
-    lines = _wrap(measure, text.upper(), font, VIDEO_W - 90)[:3]  # at most 3 lines
+    """Render a bold uppercase hook title (max 2 lines) with two colour-highlighted words."""
+    words = text.upper().split()
+    highlight = _pick_highlight_indices(words)
+    colors = {idx: HEADLINE_COLORS[k % len(HEADLINE_COLORS)] for k, idx in enumerate(sorted(highlight))}
 
+    font, space, lines = _layout_headline(words)
+    stroke = max(4, round(font.size / 9))
     ascent, descent = font.getmetrics()
     line_h = ascent + descent + 12
-    height = line_h * len(lines) + 2 * HEADLINE_STROKE
+    height = line_h * len(lines) + 2 * stroke
     img = Image.new("RGBA", (VIDEO_W, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    y = HEADLINE_STROKE
+    y = stroke
     for line in lines:
-        w = draw.textlength(line, font=font)
-        x = (VIDEO_W - w) / 2
-        draw.text(
-            (x, y),
-            line,
-            font=font,
-            fill=(255, 255, 255, 255),
-            stroke_width=HEADLINE_STROKE,
-            stroke_fill=(0, 0, 0, 240),
-        )
+        total = sum(ww for _, _, ww in line) + space * max(0, len(line) - 1)
+        x = (VIDEO_W - total) / 2
+        for i, w, ww in line:
+            draw.text(
+                (x, y),
+                w,
+                font=font,
+                fill=colors.get(i, HEADLINE_WHITE),
+                stroke_width=stroke,
+                stroke_fill=(0, 0, 0, 240),
+            )
+            x += ww + space
         y += line_h
     img.save(path)
     return height
