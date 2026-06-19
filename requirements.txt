@@ -14,3 +14,4 @@ ruff
 #   ffmpeg  -> brew install ffmpeg      (also provides libav* that PyAV/faster-whisper build against)
 #   ollama  -> brew install ollama      (local LLM runtime)
 #   model   -> ollama pull qwen3:8b     (highlight-selection LLM)
+piper-tts        # local neural text-to-speech for faceless voiceovers

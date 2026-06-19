@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""Generate an ORIGINAL faceless Short (great for the Business / SaaS / AI niche) from a topic.
+
+Pipeline (all local, all open-source — no copyrighted source footage):
+
+    script (Ollama) -> voiceover (Piper TTS, else macOS `say`) -> caption timing (Whisper)
+    -> background (Pexels B-roll if PEXELS_API_KEY set, else animated gradient)
+    -> compose 9:16 (colored headline + captions + voiceover) -> ready-to-post mp4 + caption.txt
+
+Usage:
+    python make_short.py --topic "3 AI tools every founder should use" --out output
+    python make_short.py --niche "SaaS"         # auto-pick a topic in the niche
+
+Emits newline-delimited JSON progress (same protocol as pipeline_web.py).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+
+import captions_overlay as cap
+import pipeline_db
+from pipeline_web import finalize_hashtags
+
+OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.2:3b")
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "tiny")
+PIPER_MODEL = os.environ.get("PIPER_MODEL", "models/piper/en_US-lessac-medium.onnx")
+PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", "")
+PIPER_BIN = str(Path(sys.executable).parent / "piper")
+
+_RECORDER: "pipeline_db.Recorder | None" = None
+
+
+def emit(obj: dict) -> None:
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+    if _RECORDER is not None:
+        _RECORDER.handle(obj)
+
+
+def fail(message: str):
+    emit({"type": "error", "message": message})
+    sys.exit(1)
+
+
+# --------------------------------------------------------------------------- #
+# Stage 1 — script (local LLM, structured JSON)
+# --------------------------------------------------------------------------- #
+SCRIPT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "script": {"type": "array", "items": {"type": "string"}},
+        "description": {"type": "string"},
+        "hashtags": {"type": "array", "items": {"type": "string"}},
+        "broll_queries": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["title", "script", "hashtags", "broll_queries"],
+}
+
+SCRIPT_PROMPT = """You are a scriptwriter for faceless short-form videos in the Business / SaaS / AI niche.
+Write a punchy spoken script for a 30-45 second vertical Short about: {topic}
+
+The "script" field MUST be an array of 6 to 8 spoken sentences (90-120 words total), in order:
+1) a scroll-stopping hook,
+2-6) concrete, valuable points (tips, facts, steps) — conversational, specific, no fluff,
+last) a short call to action.
+Each sentence 10-20 words, plain text to be read aloud. NO emojis, NO bullet symbols, NO numbering.
+{extra}
+Also provide:
+- title: catchy, max 8 words.
+- description: one line.
+- hashtags: 6-8 lowercase tags, no '#'.
+- broll_queries: 4 short (2-3 word) visual search terms, e.g. "city skyline timelapse", "typing laptop closeup".
+
+Return JSON only with keys: title, script, description, hashtags, broll_queries.
+Topic: {topic}
+"""
+
+
+def ollama_json(prompt: str, schema: dict, temperature: float = 0.6) -> dict:
+    body = json.dumps(
+        {
+            "model": OLLAMA_MODEL,
+            "prompt": prompt,
+            "stream": False,
+            "format": schema,
+            "options": {"num_gpu": 0, "temperature": temperature},
+            **({"think": False} if OLLAMA_MODEL.startswith("qwen3") else {}),
+        }
+    ).encode()
+    req = urllib.request.Request(
+        f"{OLLAMA_HOST}/api/generate", data=body, headers={"Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=1800) as resp:
+            data = json.loads(resp.read())
+    except Exception as exc:  # noqa: BLE001
+        fail(f"Could not reach Ollama at {OLLAMA_HOST} ({exc}). Is `ollama serve` running?")
+    if data.get("error"):
+        fail(f"Ollama error: {data['error']}")
+    text = re.sub(r"<think>.*?</think>", "", data.get("response", ""), flags=re.DOTALL)
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", text, re.DOTALL)
+        if m:
+            try:
+                return json.loads(m.group(0))
+            except json.JSONDecodeError:
+                pass
+    fail("The model did not return a usable script.")
+
+
+def pick_topic(niche: str) -> str:
+    emit({"type": "progress", "stage": "script", "label": f"Choosing a {niche} topic", "pct": 4})
+    out = ollama_json(
+        f'Give ONE specific, engaging short-video topic in the "{niche}" niche. '
+        'Return JSON: {{"topic": "<short phrase>"}}'.replace("{{", "{").replace("}}", "}"),
+        {"type": "object", "properties": {"topic": {"type": "string"}}, "required": ["topic"]},
+    )
+    return (out.get("topic") or f"{niche} tips").strip()
+
+
+def _narration_from(data: dict) -> str:
+    script = data.get("script")
+    if isinstance(script, list):
+        return " ".join(str(s).strip() for s in script if str(s).strip())
+    return str(data.get("script") or data.get("narration") or "").strip()
+
+
+def write_script(topic: str) -> dict:
+    emit({"type": "progress", "stage": "script", "label": "Writing script", "pct": 8})
+    data = ollama_json(SCRIPT_PROMPT.format(topic=topic, extra=""), SCRIPT_SCHEMA, temperature=0.6)
+    narration = _narration_from(data)
+
+    # The small model sometimes writes too little; nudge once for a fuller script.
+    if len(narration.split()) < 55:
+        emit({"type": "progress", "stage": "script", "label": "Expanding script", "pct": 12})
+        data = ollama_json(
+            SCRIPT_PROMPT.format(
+                topic=topic,
+                extra="IMPORTANT: write the FULL 6-8 sentences (90-120 words). Do not stop after one line.",
+            ),
+            SCRIPT_SCHEMA,
+            temperature=0.7,
+        )
+        narration = _narration_from(data) or narration
+
+    if not narration:
+        fail("Script had no narration.")
+    data["title"] = (data.get("title") or topic).strip()[:80]
+    data["narration"] = narration
+    if not (data.get("description") or "").strip():
+        data["description"] = data["title"]
+    emit(
+        {
+            "type": "progress",
+            "stage": "script",
+            "label": f"Script ready ({len(narration.split())} words): {data['title']}",
+            "pct": 18,
+        }
+    )
+    return data
+
+
+# --------------------------------------------------------------------------- #
+# Stage 2 — voiceover
+# --------------------------------------------------------------------------- #
+def synth_voice(narration: str, out_wav: Path) -> None:
+    emit({"type": "progress", "stage": "voiceover", "label": "Synthesizing voiceover", "pct": 24})
+    if Path(PIPER_MODEL).exists() and Path(PIPER_BIN).exists():
+        proc = subprocess.run(
+            [PIPER_BIN, "-m", PIPER_MODEL, "-f", str(out_wav)],
+            input=narration, capture_output=True, text=True,
+        )
+        if proc.returncode == 0 and out_wav.exists():
+            return
+        emit({"type": "log", "message": "Piper failed — falling back to macOS 'say'."})
+    # Fallback: macOS `say`
+    aiff = out_wav.with_suffix(".aiff")
+    subprocess.run(["say", "-o", str(aiff), narration], check=True)
+    subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(aiff), str(out_wav)], check=True)
+    aiff.unlink(missing_ok=True)
+
+
+def audio_duration(path: Path) -> float:
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=nokey=1:noprint_wrappers=1", str(path)],
+        capture_output=True, text=True,
+    )
+    try:
+        return float(proc.stdout.strip())
+    except ValueError:
+        return 0.0
+
+
+# --------------------------------------------------------------------------- #
+# Stage 3 — caption timing (Whisper on our own clean voiceover)
+# --------------------------------------------------------------------------- #
+def caption_lines(wav: Path, total: float) -> list[tuple[str, float, float]]:
+    from faster_whisper import WhisperModel
+
+    emit({"type": "progress", "stage": "captions", "label": "Timing captions", "pct": 40})
+    model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+    segments, _ = model.transcribe(str(wav), word_timestamps=True)
+    lines: list[tuple[str, float, float]] = []
+    for s in segments:
+        text = s.text.strip()
+        if text:
+            lines.append((text, max(0.0, s.start), min(total, s.end)))
+    emit({"type": "progress", "stage": "captions", "label": "Captions ready", "pct": 52})
+    return lines
+
+
+# --------------------------------------------------------------------------- #
+# Stage 4 — background (Pexels B-roll if key, else animated gradient)
+# --------------------------------------------------------------------------- #
+GRADIENT_FALLBACK = "color=c=0x0f2027:s=1080x1920"
+
+
+def gen_gradient(dur: float, out: Path) -> None:
+    spec = (
+        f"gradients=s=1080x1920:c0=0x0F2027:c1=0x203A43:c2=0x2C5364:"
+        f"x0=0:y0=0:x1=1080:y1=1920:type=linear:speed=0.012:duration={dur:.2f}:rate=30"
+    )
+    proc = subprocess.run(
+        ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i", spec,
+         "-t", f"{dur:.2f}", str(out)],
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0 or not out.exists():
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi",
+             "-i", f"{GRADIENT_FALLBACK}:d={dur:.2f}", "-t", f"{dur:.2f}", str(out)],
+            check=True,
+        )
+
+
+def fetch_broll(queries: list[str], dur: float, outdir: Path) -> Path | None:
+    if not PEXELS_API_KEY:
+        return None
+    per = max(3.0, dur / max(1, len(queries)))
+    prepared: list[Path] = []
+    for i, q in enumerate(queries):
+        try:
+            url = ("https://api.pexels.com/videos/search?per_page=1&orientation=portrait&size=medium&query="
+                   + urllib.parse.quote(q))
+            req = urllib.request.Request(url, headers={"Authorization": PEXELS_API_KEY})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read())
+            videos = data.get("videos") or []
+            if not videos:
+                continue
+            mp4s = [vf for vf in videos[0]["video_files"] if vf.get("file_type") == "video/mp4"]
+            mp4s.sort(key=lambda vf: vf.get("height", 0))
+            pick = next((vf for vf in mp4s if vf.get("height", 0) >= 1280), mp4s[-1] if mp4s else None)
+            if not pick:
+                continue
+            raw = outdir / f"broll_{i}.mp4"
+            urllib.request.urlretrieve(pick["link"], raw)
+            prep = outdir / f"broll_{i}_p.mp4"
+            subprocess.run(
+                ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(raw),
+                 "-t", f"{per:.2f}", "-vf", "crop=ih*9/16:ih,scale=1080:1920,setsar=1",
+                 "-an", "-r", "30", "-c:v", "libx264", "-preset", "veryfast", str(prep)],
+                capture_output=True, text=True,
+            )
+            if prep.exists():
+                prepared.append(prep)
+            raw.unlink(missing_ok=True)
+        except Exception as exc:  # noqa: BLE001
+            emit({"type": "log", "message": f"B-roll '{q}' skipped: {exc}"})
+    if not prepared:
+        return None
+    listfile = outdir / "broll_list.txt"
+    # Loop the prepared clips until they cover the full narration.
+    seq, total = [], 0.0
+    while total < dur:
+        for p in prepared:
+            seq.append(p)
+            total += per
+            if total >= dur:
+                break
+    listfile.write_text("".join(f"file '{p.name}'\n" for p in seq), encoding="utf-8")
+    bg = outdir / "bg.mp4"
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0",
+         "-i", listfile.name, "-t", f"{dur:.2f}", "-c", "copy", bg.name],
+        cwd=str(outdir), capture_output=True, text=True,
+    )
+    return bg if bg.exists() else None
+
+
+def make_background(dur: float, queries: list[str], outdir: Path) -> Path:
+    emit({"type": "progress", "stage": "visuals", "label": "Building background", "pct": 60})
+    bg = fetch_broll(queries, dur, outdir)
+    if bg:
+        emit({"type": "log", "message": "Using Pexels B-roll background."})
+        return bg
+    if PEXELS_API_KEY:
+        emit({"type": "log", "message": "No B-roll found — using gradient background."})
+    else:
+        emit({"type": "log", "message": "No PEXELS_API_KEY — using gradient background."})
+    bg = outdir / "bg.mp4"
+    gen_gradient(dur, bg)
+    return bg
+
+
+# --------------------------------------------------------------------------- #
+# Stage 5 — compose
+# --------------------------------------------------------------------------- #
+def compose(bg: Path, wav: Path, title: str, lines, dur: float, outdir: Path) -> Path:
+    emit({"type": "progress", "stage": "render", "label": "Composing the short", "pct": 78})
+    overlays = []
+    hl = cap.build_headline_overlay(title, outdir, "short", dur)
+    if hl:
+        overlays.append(hl)
+    overlays += cap.build_caption_overlays(lines, outdir, "short")
+
+    out = outdir / "short.mp4"
+    cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", bg.name, "-i", wav.name]
+    for ov in overlays:
+        cmd += ["-loop", "1", "-i", ov.name]
+
+    fc = "[0:v]scale=1080:1920,setsar=1[v0];"
+    prev = "v0"
+    for idx, ov in enumerate(overlays, start=2):  # inputs: 0=bg, 1=audio, 2..=png overlays
+        nxt = f"v{idx}"
+        fc += (
+            f"[{prev}][{idx}:v]overlay=0:{ov.y}:"
+            f"enable='between(t,{ov.start:.2f},{ov.end:.2f})'[{nxt}];"
+        )
+        prev = nxt
+    fc = fc.rstrip(";")
+
+    cmd += [
+        "-filter_complex", fc, "-map", f"[{prev}]", "-map", "1:a",
+        "-t", f"{dur:.2f}",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart",
+        out.name,
+    ]
+    proc = subprocess.run(cmd, cwd=str(outdir), capture_output=True, text=True)
+    if proc.returncode != 0 or not out.exists():
+        fail(f"Compose failed: {proc.stderr[:300]}")
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Generate an original faceless Short from a topic.")
+    ap.add_argument("--topic", default="", help="exact topic; if omitted, one is auto-picked for --niche")
+    ap.add_argument("--niche", default="Business/SaaS/AI")
+    ap.add_argument("--out", default="output")
+    ap.add_argument("--source", default="cli", choices=["cli", "web"])
+    args = ap.parse_args()
+
+    job = f"short-{uuid.uuid4().hex[:8]}"
+    outdir = Path(args.out) / job
+    outdir.mkdir(parents=True, exist_ok=True)
+    emit({"type": "job", "id": job})
+
+    topic = args.topic.strip() or "(auto)"
+    global _RECORDER
+    _RECORDER = pipeline_db.Recorder(
+        job_key=job, url=f"topic:{topic}", max_clips=1, source=args.source, model=OLLAMA_MODEL
+    )
+
+    try:
+        if not args.topic.strip():
+            topic = pick_topic(args.niche)
+        _RECORDER.set_video(topic, None)
+
+        script = write_script(topic)
+        wav = outdir / "voice.wav"
+        synth_voice(script["narration"], wav)
+        dur = audio_duration(wav)
+        if dur <= 0:
+            fail("Voiceover produced no audio.")
+
+        lines = caption_lines(wav, dur)
+        bg = make_background(dur, script.get("broll_queries") or [], outdir)
+        short = compose(bg, wav, script["title"], lines, dur, outdir)
+
+        tags = finalize_hashtags([str(t) for t in (script.get("hashtags") or [])])
+        # Ready-to-post caption file (title, optional description, hashtags).
+        desc = (script.get("description") or "").strip()
+        parts = [script["title"]]
+        if desc and desc != script["title"]:
+            parts.append(desc)
+        parts.append(" ".join(tags))
+        (outdir / "caption.txt").write_text("\n\n".join(parts) + "\n", encoding="utf-8")
+        emit(
+            {
+                "type": "clip",
+                "index": 1,
+                "title": script["title"],
+                "file": short.name,
+                "url": f"/api/clips/{outdir.name}/{short.name}",
+                "duration": round(dur, 1),
+                "hashtags": tags,
+            }
+        )
+        emit({"type": "done", "count": 1})
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        fail(f"{type(exc).__name__}: {exc}")
+    finally:
+        if _RECORDER:
+            _RECORDER.close()
+
+
+if __name__ == "__main__":
+    main()

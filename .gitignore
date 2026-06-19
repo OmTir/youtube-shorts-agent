@@ -29,3 +29,6 @@ output/
 
 # OS
 .DS_Store
+
+# Local TTS voice models (large binaries)
+models/
