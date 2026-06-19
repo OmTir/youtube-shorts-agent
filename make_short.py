@@ -68,9 +68,10 @@ def _p(rel: str) -> Path:
 
 # Voice per language. engine: kokoro (most natural) -> piper -> macOS `say`, with graceful fallback.
 VOICES = {
-    "en": {"engine": "kokoro", "kokoro_voice": "af_heart", "piper": "models/piper/en_US-lessac-medium.onnx"},
+    "en": {"engine": "kokoro", "kokoro_voice": "af_heart", "kokoro_lang": "en-us",
+           "piper": "models/piper/en_US-lessac-medium.onnx"},
+    "hi": {"engine": "kokoro", "kokoro_voice": "hf_alpha", "kokoro_lang": "hi", "say": "Lekha"},
     "ar": {"engine": "piper", "piper": "models/piper/ar_JO-kareem-medium.onnx", "say": "Majed"},
-    "hi": {"engine": "say", "say": "Lekha"},  # Piper has no Hindi; macOS Lekha is good
 }
 LANG_NAMES = {"en": "English", "hi": "Hindi", "ar": "Arabic"}
 _KOKORO = None  # cached model
@@ -243,14 +244,14 @@ def _master(src: Path, dst: Path) -> None:
         subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(src), str(dst)], check=True)
 
 
-def _kokoro_synth(text: str, voice_name: str, raw: Path) -> bool:
+def _kokoro_synth(text: str, voice_name: str, raw: Path, lang: str = "en-us") -> bool:
     global _KOKORO
     import soundfile as sf
     from kokoro_onnx import Kokoro
 
     if _KOKORO is None:
         _KOKORO = Kokoro(str(_p(KOKORO_ONNX)), str(_p(KOKORO_VOICES)))
-    samples, sr = _KOKORO.create(text, voice=voice_name, speed=1.0, lang="en-us")
+    samples, sr = _KOKORO.create(text, voice=voice_name, speed=1.0, lang=lang)
     sf.write(str(raw), samples, sr)
     return raw.exists()
 
@@ -263,9 +264,11 @@ def synth_voice(narration: str, out_wav: Path, lang: str = "en") -> None:
 
     if voice.get("engine") == "kokoro" and _p(KOKORO_ONNX).exists():
         try:
-            done = _kokoro_synth(narration, voice.get("kokoro_voice", "af_heart"), raw)
+            done = _kokoro_synth(
+                narration, voice.get("kokoro_voice", "af_heart"), raw, voice.get("kokoro_lang", "en-us")
+            )
         except Exception as exc:  # noqa: BLE001
-            emit({"type": "log", "message": f"Kokoro failed ({exc}) — falling back to Piper."})
+            emit({"type": "log", "message": f"Kokoro failed ({exc}) — falling back."})
 
     piper_model = voice.get("piper")
     if not done and piper_model and _p(piper_model).exists() and Path(PIPER_BIN).exists():
