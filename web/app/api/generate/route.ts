@@ -7,18 +7,38 @@ export const dynamic = "force-dynamic";
 // Streams the Python pipeline's JSON progress lines to the browser as Server-Sent Events.
 export async function GET(req: Request): Promise<Response> {
   const { searchParams } = new URL(req.url);
+  const mode = searchParams.get("mode") === "create" ? "create" : "clip";
   const url = searchParams.get("url");
+  const topic = searchParams.get("topic")?.trim() ?? "";
   const maxClips = parseInt(searchParams.get("maxClips") ?? "5", 10) || 5;
   const wantTranscript = searchParams.get("transcript") !== "0";
   const wantHeadline = searchParams.get("headline") !== "0";
 
-  if (!url) {
+  if (mode === "clip" && !url) {
     return new Response("Missing 'url' query parameter", { status: 400 });
+  }
+  if (mode === "create" && topic.length < 3) {
+    return new Response("Missing or too-short 'topic' query parameter", { status: 400 });
   }
 
   const repoRoot = path.resolve(process.cwd(), "..");
   const python = path.join(repoRoot, "venv", "bin", "python");
-  const script = path.join(repoRoot, "pipeline_web.py");
+  const script = path.join(repoRoot, mode === "create" ? "make_short.py" : "pipeline_web.py");
+  const scriptArgs =
+    mode === "create"
+      ? [script, "--topic", topic, "--out", "output", "--source", "web"]
+      : [
+          script,
+          url as string,
+          "--max-clips",
+          String(maxClips),
+          "--out",
+          "output",
+          "--source",
+          "web",
+          wantTranscript ? "--transcript" : "--no-transcript",
+          wantHeadline ? "--headline" : "--no-headline",
+        ];
 
   const encoder = new TextEncoder();
 
@@ -39,22 +59,7 @@ export async function GET(req: Request): Promise<Response> {
         if (!closed) controller.enqueue(encoder.encode(`data: ${line}\n\n`));
       };
 
-      const child = spawn(
-        python,
-        [
-          script,
-          url,
-          "--max-clips",
-          String(maxClips),
-          "--out",
-          "output",
-          "--source",
-          "web",
-          wantTranscript ? "--transcript" : "--no-transcript",
-          wantHeadline ? "--headline" : "--no-headline",
-        ],
-        { cwd: repoRoot },
-      );
+      const child = spawn(python, scriptArgs, { cwd: repoRoot });
 
       let buf = "";
       child.stdout.on("data", (chunk: Buffer) => {

@@ -4,7 +4,17 @@ import { useCallback, useMemo, useRef, useState } from "react";
 
 /* ----------------------------- Types ----------------------------- */
 
-type Stage = "download" | "transcribe" | "highlights" | "render";
+type Stage =
+  | "download"
+  | "transcribe"
+  | "highlights"
+  | "render"
+  | "script"
+  | "voiceover"
+  | "captions"
+  | "visuals";
+
+type Mode = "clip" | "create";
 
 type StageStatus = "pending" | "active" | "done";
 
@@ -35,11 +45,18 @@ type SSEMessage =
 
 /* --------------------------- Constants ---------------------------- */
 
-const STAGES: { key: Stage; label: string }[] = [
+const CLIP_STAGES: { key: Stage; label: string }[] = [
   { key: "download", label: "Download" },
   { key: "transcribe", label: "Transcribe" },
   { key: "highlights", label: "Find highlights" },
   { key: "render", label: "Render clips" },
+];
+
+const CREATE_STAGES: { key: Stage; label: string }[] = [
+  { key: "script", label: "Script" },
+  { key: "voiceover", label: "Voiceover" },
+  { key: "captions", label: "Captions" },
+  { key: "render", label: "Compose" },
 ];
 
 const MAX_CLIP_OPTIONS = [3, 5, 8, 10];
@@ -180,10 +197,14 @@ function AlertIcon() {
 /* --------------------------- Component ---------------------------- */
 
 export default function Home() {
+  const [mode, setMode] = useState<Mode>("clip");
   const [url, setUrl] = useState("");
+  const [topic, setTopic] = useState("");
   const [maxClips, setMaxClips] = useState(5);
   const [transcript, setTranscript] = useState(true);
   const [headline, setHeadline] = useState(true);
+
+  const STAGES = mode === "create" ? CREATE_STAGES : CLIP_STAGES;
 
   const [isRunning, setIsRunning] = useState(false);
   const [jobId, setJobId] = useState<string | null>(null);
@@ -208,7 +229,8 @@ export default function Home() {
   const finishedRef = useRef(false);
 
   const urlValid = useMemo(() => looksLikeUrl(url), [url]);
-  const canSubmit = urlValid && !isRunning;
+  const topicValid = topic.trim().length >= 3;
+  const canSubmit = (mode === "clip" ? urlValid : topicValid) && !isRunning;
 
   const stageStatus = useCallback(
     (stage: Stage): StageStatus => {
@@ -247,11 +269,13 @@ export default function Home() {
       setJobId(null);
       setIsRunning(true);
 
-      const es = new EventSource(
-        `/api/generate?url=${encodeURIComponent(url)}&maxClips=${maxClips}&transcript=${
-          transcript ? 1 : 0
-        }&headline=${headline ? 1 : 0}`
-      );
+      const endpoint =
+        mode === "create"
+          ? `/api/generate?mode=create&topic=${encodeURIComponent(topic)}`
+          : `/api/generate?url=${encodeURIComponent(url)}&maxClips=${maxClips}&transcript=${
+              transcript ? 1 : 0
+            }&headline=${headline ? 1 : 0}`;
+      const es = new EventSource(endpoint);
       esRef.current = es;
 
       es.onmessage = (event: MessageEvent) => {
@@ -330,7 +354,7 @@ export default function Home() {
         stopStream();
       };
     },
-    [canSubmit, url, maxClips, transcript, headline, stopStream]
+    [canSubmit, mode, url, topic, maxClips, transcript, headline, STAGES, stopStream]
   );
 
   const stepClips = (delta: number) => {
@@ -372,6 +396,30 @@ export default function Home() {
 
         {/* Forge form */}
         <form className="forge card" onSubmit={handleSubmit}>
+          <div className="mode-switch" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === "clip"}
+              className={`mode-btn ${mode === "clip" ? "is-active" : ""}`}
+              onClick={() => setMode("clip")}
+              disabled={isRunning}
+            >
+              Clip from URL
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === "create"}
+              className={`mode-btn ${mode === "create" ? "is-active" : ""}`}
+              onClick={() => setMode("create")}
+              disabled={isRunning}
+            >
+              Create from topic
+            </button>
+          </div>
+
+          {mode === "clip" ? (
           <div className="forge-row">
             <div
               className={`input-wrap ${
@@ -422,7 +470,25 @@ export default function Home() {
               </button>
             </div>
           </div>
+          ) : (
+          <div className="input-wrap">
+            <span className="input-icon">
+              <SparkIcon />
+            </span>
+            <input
+              type="text"
+              placeholder="Topic — e.g. 3 AI tools every founder should use"
+              value={topic}
+              onChange={(e) => setTopic(e.target.value)}
+              disabled={isRunning}
+              aria-label="Short topic"
+              spellCheck={false}
+            />
+          </div>
+          )}
 
+          {mode === "clip" && (
+          <>
           <label className={`toggle-row ${transcript ? "is-on" : ""}`}>
             <input
               type="checkbox"
@@ -464,21 +530,30 @@ export default function Home() {
               </span>
             </span>
           </label>
+          </>
+          )}
 
           <button type="submit" className="generate-btn" disabled={!canSubmit}>
             {isRunning ? (
               <>
-                <span className="spinner" /> Forging shorts…
+                <span className="spinner" />{" "}
+                {mode === "create" ? "Creating short…" : "Forging shorts…"}
               </>
             ) : (
               <>
-                <SparkIcon /> Generate Shorts
+                <SparkIcon /> {mode === "create" ? "Create Short" : "Generate Shorts"}
               </>
             )}
           </button>
 
-          {url && !urlValid && (
+          {mode === "clip" && url && !urlValid && (
             <p className="hint hint-warn">Enter a valid video URL.</p>
+          )}
+          {mode === "create" && (
+            <p className="hint">
+              Original AI-scripted voiceover Short — no copyright issues. Best for
+              Business / SaaS / AI tips.
+            </p>
           )}
         </form>
       </section>

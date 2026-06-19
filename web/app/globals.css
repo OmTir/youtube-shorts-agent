@@ -834,3 +834,37 @@ body {
   border-color: var(--violet);
   color: #fff;
 }
+
+/* ----- mode switch (Clip from URL / Create from topic) ----- */
+.mode-switch {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--card);
+  margin-bottom: 4px;
+}
+.mode-btn {
+  flex: 1 1 0;
+  padding: 9px 12px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.9rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.18s ease, color 0.18s ease;
+}
+.mode-btn:hover:not(:disabled) {
+  color: var(--text);
+}
+.mode-btn.is-active {
+  background: var(--accent-grad);
+  color: #fff;
+  box-shadow: 0 4px 14px -4px rgba(139, 92, 246, 0.6);
+}
+.mode-btn:disabled {
+  cursor: default;
+}
