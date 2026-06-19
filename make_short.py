@@ -53,17 +53,27 @@ _load_env()
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.2:3b")
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "tiny")
-PIPER_MODEL = os.environ.get("PIPER_MODEL", "models/piper/en_US-lessac-medium.onnx")
 PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", "")
 PIPER_BIN = str(Path(sys.executable).parent / "piper")
+KOKORO_ONNX = os.environ.get("KOKORO_ONNX", "models/kokoro/kokoro-v1.0.onnx")
+KOKORO_VOICES = os.environ.get("KOKORO_VOICES", "models/kokoro/voices-v1.0.bin")
+REPO = Path(__file__).resolve().parent
 
-# Voice per language: prefer a Piper model, else macOS `say` voice.
+
+def _p(rel: str) -> Path:
+    """Resolve a model path relative to the repo root (so cwd doesn't matter)."""
+    p = Path(rel)
+    return p if p.is_absolute() else REPO / p
+
+
+# Voice per language. engine: kokoro (most natural) -> piper -> macOS `say`, with graceful fallback.
 VOICES = {
-    "en": {"piper": "models/piper/en_US-lessac-medium.onnx", "say": None},
-    "ar": {"piper": "models/piper/ar_JO-kareem-medium.onnx", "say": "Majed"},
-    "hi": {"piper": None, "say": "Lekha"},  # Piper has no Hindi voice; macOS Lekha is good
+    "en": {"engine": "kokoro", "kokoro_voice": "af_heart", "piper": "models/piper/en_US-lessac-medium.onnx"},
+    "ar": {"engine": "piper", "piper": "models/piper/ar_JO-kareem-medium.onnx", "say": "Majed"},
+    "hi": {"engine": "say", "say": "Lekha"},  # Piper has no Hindi; macOS Lekha is good
 }
 LANG_NAMES = {"en": "English", "hi": "Hindi", "ar": "Arabic"}
+_KOKORO = None  # cached model
 
 _RECORDER: "pipeline_db.Recorder | None" = None
 
@@ -215,26 +225,65 @@ def write_script(topic: str, lang: str = "en") -> dict:
 # --------------------------------------------------------------------------- #
 # Stage 2 — voiceover
 # --------------------------------------------------------------------------- #
+# Mastering chain: remove rumble, gentle compression for fullness, normalize loudness for social.
+_MASTER_AF = (
+    "highpass=f=80,"
+    "acompressor=threshold=-18dB:ratio=3:attack=5:release=120,"
+    "loudnorm=I=-16:TP=-1.5:LRA=11"
+)
+
+
+def _master(src: Path, dst: Path) -> None:
+    proc = subprocess.run(
+        ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(src),
+         "-af", _MASTER_AF, "-ar", "44100", "-ac", "1", str(dst)],
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0 or not dst.exists():
+        subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(src), str(dst)], check=True)
+
+
+def _kokoro_synth(text: str, voice_name: str, raw: Path) -> bool:
+    global _KOKORO
+    import soundfile as sf
+    from kokoro_onnx import Kokoro
+
+    if _KOKORO is None:
+        _KOKORO = Kokoro(str(_p(KOKORO_ONNX)), str(_p(KOKORO_VOICES)))
+    samples, sr = _KOKORO.create(text, voice=voice_name, speed=1.0, lang="en-us")
+    sf.write(str(raw), samples, sr)
+    return raw.exists()
+
+
 def synth_voice(narration: str, out_wav: Path, lang: str = "en") -> None:
     emit({"type": "progress", "stage": "voiceover", "label": "Synthesizing voiceover", "pct": 24})
     voice = VOICES.get(lang, VOICES["en"])
+    raw = out_wav.with_name("voice_raw.wav")
+    done = False
+
+    if voice.get("engine") == "kokoro" and _p(KOKORO_ONNX).exists():
+        try:
+            done = _kokoro_synth(narration, voice.get("kokoro_voice", "af_heart"), raw)
+        except Exception as exc:  # noqa: BLE001
+            emit({"type": "log", "message": f"Kokoro failed ({exc}) — falling back to Piper."})
+
     piper_model = voice.get("piper")
-    if piper_model and Path(piper_model).exists() and Path(PIPER_BIN).exists():
+    if not done and piper_model and _p(piper_model).exists() and Path(PIPER_BIN).exists():
         proc = subprocess.run(
-            [PIPER_BIN, "-m", piper_model, "-f", str(out_wav)],
+            [PIPER_BIN, "-m", str(_p(piper_model)), "-f", str(raw)],
             input=narration, capture_output=True, text=True,
         )
-        if proc.returncode == 0 and out_wav.exists():
-            return
-        emit({"type": "log", "message": "Piper failed — falling back to macOS 'say'."})
-    # macOS `say` (used directly for languages without a Piper voice, e.g. Hindi).
-    say_cmd = ["say"]
-    if voice.get("say"):
-        say_cmd += ["-v", voice["say"]]
-    aiff = out_wav.with_suffix(".aiff")
-    subprocess.run(say_cmd + ["-o", str(aiff), narration], check=True)
-    subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(aiff), str(out_wav)], check=True)
-    aiff.unlink(missing_ok=True)
+        done = proc.returncode == 0 and raw.exists()
+
+    if not done:  # macOS `say` (also the path for Hindi)
+        say_cmd = ["say"] + (["-v", voice["say"]] if voice.get("say") else [])
+        aiff = raw.with_suffix(".aiff")
+        subprocess.run(say_cmd + ["-o", str(aiff), narration], check=True)
+        subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(aiff), str(raw)], check=True)
+        aiff.unlink(missing_ok=True)
+
+    _master(raw, out_wav)               # polish: fuller, louder, consistent
+    raw.unlink(missing_ok=True)
 
 
 def audio_duration(path: Path) -> float:

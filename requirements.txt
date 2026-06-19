@@ -21,3 +21,5 @@ google-api-python-client  # YouTube Data API v3 upload
 google-auth-oauthlib      # YouTube OAuth flow
 google-auth-httplib2
 tweepy                    # X.com (Twitter) video posting
+kokoro-onnx               # high-quality natural local TTS (default English voice)
+soundfile
