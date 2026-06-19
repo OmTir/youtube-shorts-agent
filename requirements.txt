@@ -17,3 +17,6 @@ ruff
 piper-tts        # local neural text-to-speech for faceless voiceovers
 arabic-reshaper  # shape Arabic text for correct burned captions (no libraqm)
 python-bidi      # right-to-left ordering for Arabic captions
+google-api-python-client  # YouTube Data API v3 upload
+google-auth-oauthlib      # YouTube OAuth flow
+google-auth-httplib2

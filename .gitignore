@@ -33,3 +33,8 @@ output/
 
 # Local TTS voice models (large binaries)
 models/
+
+# OAuth secrets / tokens (publishing)
+client_secret.json
+.youtube_token.json
+.x_token.json
