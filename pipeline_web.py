@@ -56,19 +56,24 @@ OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
 # model) emits long thinking traces even with think:false — minutes per call. llama3.2:3b
 # answers directly and fits easily. Override with OLLAMA_MODEL (e.g. qwen3:8b after a GPU upgrade).
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.2:3b")
+# Whisper model. "tiny" is fast on 8 GB CPU; bump to base/small for accuracy (or after a GPU upgrade).
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "tiny")
 
 
-def ollama_generate(prompt: str) -> str:
+def ollama_generate(prompt: str, fmt: dict | str | None = None, temperature: float = 0.4) -> str:
     """Call the local Ollama HTTP API. num_gpu=0 forces CPU — the Metal backend in this
-    Ventura-compatible Ollama build (0.30.10) crashes (GGML_ASSERT(buf_dst), llama.cpp #17869)."""
+    Ventura-compatible Ollama build (0.30.10) crashes (GGML_ASSERT(buf_dst), llama.cpp #17869).
+    Pass `fmt` (a JSON schema) to force structured JSON output."""
     body: dict = {
         "model": OLLAMA_MODEL,
         "prompt": prompt,
         "stream": False,
-        "options": {"num_gpu": 0, "temperature": 0.4},
+        "options": {"num_gpu": 0, "temperature": temperature},
     }
     if OLLAMA_MODEL.startswith("qwen3"):  # reasoning model — try to suppress thinking
         body["think"] = False
+    if fmt is not None:
+        body["format"] = fmt
     payload = json.dumps(body).encode()
     req = urllib.request.Request(
         f"{OLLAMA_HOST}/api/generate",
@@ -182,8 +187,9 @@ def transcribe(video: Path) -> list[Seg]:
     from faster_whisper import WhisperModel
 
     emit({"type": "progress", "stage": "transcribe", "label": "Loading model", "pct": 24})
-    model = WhisperModel("base", device="cpu", compute_type="int8")
-    segments, info = model.transcribe(str(video), word_timestamps=True)
+    model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+    # task="translate" => output is always English subtitles, whatever the source language.
+    segments, info = model.transcribe(str(video), word_timestamps=True, task="translate")
     duration = getattr(info, "duration", 0) or 0
 
     segs: list[Seg] = []
@@ -205,24 +211,40 @@ def transcribe(video: Path) -> list[Seg]:
 # --------------------------------------------------------------------------- #
 # Stage 3 — highlight selection (local LLM)
 # --------------------------------------------------------------------------- #
-PROMPT_TEMPLATE = """You are given a timestamped transcript of a video. Choose the {max_clips} best \
-moments to turn into short vertical clips. Each clip should be a self-contained, interesting moment, \
-ideally 20-60 seconds long, using start/end times (in seconds) that come from the transcript.
+PROMPT_TEMPLATE = """You are a viral short-form video editor. You are given a timestamped transcript \
+(times in seconds) of a video. Pick the {max_clips} most engaging, self-contained moments to turn into \
+short vertical clips — strong hooks, complete thoughts, ideally 20-60 seconds each.
 
-Respond with ONLY the clips and nothing else. Use EXACTLY this format, one block per clip:
+Rules:
+- Use start/end times taken from the transcript (in seconds). end must be greater than start.
+- Spread the picks across the video; do not overlap clips.
+- Write every title in ENGLISH, short and catchy.
 
-START: <seconds>
-END: <seconds>
-TITLE: <short catchy title>
-
-Example:
-START: 12
-END: 48
-TITLE: The big reveal
+Return JSON only, matching this shape:
+{{"clips": [{{"start": <number>, "end": <number>, "title": "<english title>"}}]}}
 
 Transcript:
 {transcript}
 """
+
+CLIPS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "clips": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "start": {"type": "number"},
+                    "end": {"type": "number"},
+                    "title": {"type": "string"},
+                },
+                "required": ["start", "end", "title"],
+            },
+        }
+    },
+    "required": ["clips"],
+}
 
 _START_RE = re.compile(r"start\b[\s:=]*([0-9]+(?::[0-9]{1,2}){0,2}(?:\.[0-9]+)?)", re.IGNORECASE)
 _END_RE = re.compile(r"end\b[\s:=]*([0-9]+(?::[0-9]{1,2}){0,2}(?:\.[0-9]+)?)", re.IGNORECASE)
@@ -243,6 +265,31 @@ def parse_clips(text: str) -> list[tuple[float, float, str]]:
         tm = _TITLE_RE.search(block)
         title = (tm.group(1).strip().strip("*\"'`").splitlines()[0][:80] if tm else "Clip") or "Clip"
         clips.append((start, end, title))
+    return clips
+
+
+def parse_json_clips(text: str) -> list[tuple[float, float, str]]:
+    """Parse a JSON object/array of clips (preferred path with schema-enforced output)."""
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        m = re.search(r"\{.*\}", text, re.DOTALL)
+        if not m:
+            return []
+        try:
+            data = json.loads(m.group(0))
+        except json.JSONDecodeError:
+            return []
+    items = data.get("clips") if isinstance(data, dict) else data
+    clips: list[tuple[float, float, str]] = []
+    for it in items or []:
+        try:
+            start, end = float(it["start"]), float(it["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        title = (str(it.get("title", "Clip")).strip()[:80]) or "Clip"
+        if end > start:
+            clips.append((start, end, title))
     return clips
 
 
@@ -274,7 +321,10 @@ def select_highlights(segs: list[Seg], max_clips: int) -> list[tuple[float, floa
     transcript = "\n".join(f"{s.start:.1f}-{s.end:.1f}: {s.text}" for s in segs)
     prompt = PROMPT_TEMPLATE.format(max_clips=max_clips, transcript=transcript)
 
-    clips = parse_clips(ollama_generate(prompt))[:max_clips]
+    # Schema-enforced JSON output is the reliable path; fall back to tolerant text parsing.
+    response = ollama_generate(prompt, fmt=CLIPS_SCHEMA, temperature=0.2)
+    clips = parse_json_clips(response) or parse_clips(response)
+    clips = clips[:max_clips]
 
     # Clamp to the transcript's bounds and drop degenerate clips.
     vid_end = segs[-1].end if segs else None
