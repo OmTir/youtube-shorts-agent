@@ -20,3 +20,4 @@ python-bidi      # right-to-left ordering for Arabic captions
 google-api-python-client  # YouTube Data API v3 upload
 google-auth-oauthlib      # YouTube OAuth flow
 google-auth-httplib2
+tweepy                    # X.com (Twitter) video posting

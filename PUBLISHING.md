@@ -37,9 +37,30 @@ It reads the video + `caption.txt` (title, description, hashtags) from the job f
 
 ---
 
-## 🟡 X.com (planned next)
-Needs a free **X Developer** account → an app with API key/secret + access token/secret (stored in `.env`).
-Free tier allows ~500 posts/month with video. Setup steps will be added when the uploader lands.
+## ✅ X.com (works today)
+
+### One-time setup
+1. Apply for a free developer account at https://developer.x.com/ → create a **Project + App**.
+2. In the App's **User authentication settings**: enable **OAuth 1.0a**, App permissions **Read and Write**.
+3. Generate: **API Key & Secret** and an **Access Token & Secret** (for your account).
+4. Add them to `.env`:
+   ```
+   X_API_KEY=...
+   X_API_SECRET=...
+   X_ACCESS_TOKEN=...
+   X_ACCESS_SECRET=...
+   ```
+
+### Post a Short
+```bash
+./venv/bin/python publish_x.py output/short-XXXXXXXX
+```
+Posts the video with a tweet built from `caption.txt` (title + hashtags, trimmed to 270 chars).
+
+### Notes
+- Free tier ≈ 500 posts/month (write). Video ≤ 140s, mp4 — our Shorts qualify.
+- Media upload uses API v1.1 (chunked), tweet creation uses API v2 — both available on the free tier
+  for your own account.
 
 ---
 
