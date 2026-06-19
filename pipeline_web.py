@@ -98,6 +98,14 @@ class Seg:
     text: str
 
 
+@dataclass
+class Highlight:
+    start: float
+    end: float
+    title: str
+    hashtags: list[str]  # content tags from the model (trending tags merged in at emit time)
+
+
 def srt_time(t: float) -> str:
     ms = int(round(max(0.0, t) * 1000))
     h, ms = divmod(ms, 3_600_000)
@@ -215,13 +223,14 @@ PROMPT_TEMPLATE = """You are a viral short-form video editor. You are given a ti
 (times in seconds) of a video. Pick the {max_clips} most engaging, self-contained moments to turn into \
 short vertical clips — strong hooks, complete thoughts, ideally 20-60 seconds each.
 
-Rules:
-- Use start/end times taken from the transcript (in seconds). end must be greater than start.
-- Spread the picks across the video; do not overlap clips.
-- Write every title in ENGLISH, short and catchy.
+For EACH clip provide:
+- start, end: times (seconds) taken from the transcript; end greater than start; do not overlap clips.
+- title: a SHORT, catchy, scroll-stopping English title (max ~8 words). No quotes.
+- hashtags: 6-8 relevant lowercase hashtags WITHOUT the '#', specific to THIS clip's topic/content
+  (e.g. "comedy", "cricket", "motivation"). No spaces inside a hashtag.
 
 Return JSON only, matching this shape:
-{{"clips": [{{"start": <number>, "end": <number>, "title": "<english title>"}}]}}
+{{"clips": [{{"start": <number>, "end": <number>, "title": "<title>", "hashtags": ["tag1","tag2"]}}]}}
 
 Transcript:
 {transcript}
@@ -238,22 +247,50 @@ CLIPS_SCHEMA = {
                     "start": {"type": "number"},
                     "end": {"type": "number"},
                     "title": {"type": "string"},
+                    "hashtags": {"type": "array", "items": {"type": "string"}},
                 },
-                "required": ["start", "end", "title"],
+                "required": ["start", "end", "title", "hashtags"],
             },
         }
     },
     "required": ["clips"],
 }
 
+# Broadly-trending evergreen Shorts hashtags merged into every clip (no live trends API locally).
+TRENDING_HASHTAGS = [
+    "shorts", "youtubeshorts", "viral", "trending", "fyp", "foryou", "reels", "viralshorts",
+]
+
+
+def normalize_hashtags(tags: list[str]) -> list[str]:
+    """Clean to '#word' form: strip '#', drop non-alphanumerics, dedupe (case-insensitive)."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in tags:
+        word = re.sub(r"[^0-9A-Za-z]", "", str(raw).lstrip("#"))
+        if not word:
+            continue
+        key = word.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(f"#{word}")
+    return out
+
+
+def finalize_hashtags(content_tags: list[str], limit: int = 12) -> list[str]:
+    """Content tags first, then trending tags, normalized and deduped."""
+    return normalize_hashtags([*content_tags, *TRENDING_HASHTAGS])[:limit]
+
+
 _START_RE = re.compile(r"start\b[\s:=]*([0-9]+(?::[0-9]{1,2}){0,2}(?:\.[0-9]+)?)", re.IGNORECASE)
 _END_RE = re.compile(r"end\b[\s:=]*([0-9]+(?::[0-9]{1,2}){0,2}(?:\.[0-9]+)?)", re.IGNORECASE)
 _TITLE_RE = re.compile(r"title\b[\s:=]*(.+)", re.IGNORECASE)
 
 
-def parse_clips(text: str) -> list[tuple[float, float, str]]:
+def parse_clips(text: str) -> list[Highlight]:
     """Tolerant parser: split on each 'START', then pull end/title from that block."""
-    clips: list[tuple[float, float, str]] = []
+    clips: list[Highlight] = []
     blocks = re.split(r"(?i)(?=start\b[\s:=])", text)
     for block in blocks:
         sm, em = _START_RE.search(block), _END_RE.search(block)
@@ -264,11 +301,11 @@ def parse_clips(text: str) -> list[tuple[float, float, str]]:
             continue
         tm = _TITLE_RE.search(block)
         title = (tm.group(1).strip().strip("*\"'`").splitlines()[0][:80] if tm else "Clip") or "Clip"
-        clips.append((start, end, title))
+        clips.append(Highlight(start, end, title, []))
     return clips
 
 
-def parse_json_clips(text: str) -> list[tuple[float, float, str]]:
+def parse_json_clips(text: str) -> list[Highlight]:
     """Parse a JSON object/array of clips (preferred path with schema-enforced output)."""
     try:
         data = json.loads(text)
@@ -281,23 +318,25 @@ def parse_json_clips(text: str) -> list[tuple[float, float, str]]:
         except json.JSONDecodeError:
             return []
     items = data.get("clips") if isinstance(data, dict) else data
-    clips: list[tuple[float, float, str]] = []
+    clips: list[Highlight] = []
     for it in items or []:
         try:
             start, end = float(it["start"]), float(it["end"])
         except (KeyError, TypeError, ValueError):
             continue
         title = (str(it.get("title", "Clip")).strip()[:80]) or "Clip"
+        raw_tags = it.get("hashtags") or []
+        tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
         if end > start:
-            clips.append((start, end, title))
+            clips.append(Highlight(start, end, title, tags))
     return clips
 
 
 def heuristic_clips(
     segs: list[Seg], max_clips: int, target: float = 35.0, min_len: float = 12.0
-) -> list[tuple[float, float, str]]:
+) -> list[Highlight]:
     """Fallback when the LLM output is unusable: chunk the transcript into ~target-second clips."""
-    clips: list[tuple[float, float, str]] = []
+    clips: list[Highlight] = []
     cur_start: float | None = None
     cur_text = ""
     for s in segs:
@@ -306,17 +345,17 @@ def heuristic_clips(
         cur_text = f"{cur_text} {s.text}".strip()
         if s.end - cur_start >= target:
             title = " ".join(cur_text.split()[:7])[:80] or "Highlight"
-            clips.append((cur_start, s.end, title))
+            clips.append(Highlight(cur_start, s.end, title, []))
             cur_start, cur_text = None, ""
             if len(clips) >= max_clips:
                 break
     if cur_start is not None and len(clips) < max_clips and segs and segs[-1].end - cur_start >= min_len:
         title = " ".join(cur_text.split()[:7])[:80] or "Highlight"
-        clips.append((cur_start, segs[-1].end, title))
+        clips.append(Highlight(cur_start, segs[-1].end, title, []))
     return clips[:max_clips]
 
 
-def select_highlights(segs: list[Seg], max_clips: int) -> list[tuple[float, float, str]]:
+def select_highlights(segs: list[Seg], max_clips: int) -> list[Highlight]:
     emit({"type": "progress", "stage": "highlights", "label": f"Analyzing transcript ({OLLAMA_MODEL})", "pct": 58})
     transcript = "\n".join(f"{s.start:.1f}-{s.end:.1f}: {s.text}" for s in segs)
     prompt = PROMPT_TEMPLATE.format(max_clips=max_clips, transcript=transcript)
@@ -329,8 +368,10 @@ def select_highlights(segs: list[Seg], max_clips: int) -> list[tuple[float, floa
     # Clamp to the transcript's bounds and drop degenerate clips.
     vid_end = segs[-1].end if segs else None
     if vid_end is not None:
-        clips = [(max(0.0, s), min(e, vid_end), t) for s, e, t in clips if s < vid_end]
-    clips = [(s, e, t) for s, e, t in clips if e - s >= 3.0]
+        clips = [h for h in clips if h.start < vid_end]
+        for h in clips:
+            h.start, h.end = max(0.0, h.start), min(h.end, vid_end)
+    clips = [h for h in clips if h.end - h.start >= 3.0]
 
     if not clips:
         emit({"type": "log", "message": "Model output unusable — falling back to automatic segmentation."})
@@ -474,7 +515,7 @@ def render_with_overlays(
 def render(
     source: Path,
     segs: list[Seg],
-    clips: list[tuple[float, float, str]],
+    clips: list[Highlight],
     outdir: Path,
 ) -> int:
     n = len(clips)
@@ -488,7 +529,8 @@ def render(
     if caps_mode == "none":
         emit({"type": "log", "message": "No caption renderer available — clips will have no captions."})
 
-    for i, (start, end, title) in enumerate(clips, start=1):
+    for i, h in enumerate(clips, start=1):
+        start, end, title = h.start, h.end, h.title
         base = 65 + (i - 1) / n * 34
         emit(
             {
@@ -531,6 +573,7 @@ def render(
                 "file": out.name,
                 "url": f"/api/clips/{outdir.name}/{out.name}",
                 "duration": round(end - start, 1),
+                "hashtags": finalize_hashtags(h.hashtags),
             }
         )
     return made
@@ -549,18 +592,18 @@ def probe_duration(path: Path) -> float:
         return 0.0
 
 
-def time_segment_clips(duration: float, max_clips: int, target: float = 35.0) -> list[tuple[float, float, str]]:
+def time_segment_clips(duration: float, max_clips: int, target: float = 35.0) -> list[Highlight]:
     """Transcript-free segmentation: evenly spaced ~target-second windows across the video."""
     if duration <= 3:
         return []
     seg = min(target, duration)
     count = max(1, min(max_clips, int(duration // seg)))
-    clips: list[tuple[float, float, str]] = []
+    clips: list[Highlight] = []
     for i in range(count):
         start = i * (duration / count)
         end = min(start + seg, duration)
         if end - start >= 3:
-            clips.append((round(start, 2), round(end, 2), f"Clip {i + 1}"))
+            clips.append(Highlight(round(start, 2), round(end, 2), f"Clip {i + 1}", []))
     return clips
 
 

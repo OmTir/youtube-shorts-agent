@@ -14,6 +14,7 @@ interface Clip {
   file: string;
   url: string;
   duration: number;
+  hashtags: string[];
 }
 
 type SSEMessage =
@@ -27,6 +28,7 @@ type SSEMessage =
       file: string;
       url: string;
       duration: number;
+      hashtags?: string[];
     }
   | { type: "done"; count: number }
   | { type: "error"; message: string };
@@ -137,6 +139,25 @@ function DownloadIcon() {
   );
 }
 
+function CopyIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="16"
+      height="16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="9" y="9" width="11" height="11" rx="2" />
+      <path d="M5 15V5a2 2 0 0 1 2-2h10" />
+    </svg>
+  );
+}
+
 function AlertIcon() {
   return (
     <svg
@@ -173,6 +194,14 @@ export default function Home() {
   );
   const [clips, setClips] = useState<Clip[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
+
+  const copyCaption = useCallback((clip: Clip) => {
+    const text = [clip.title, clip.hashtags.join(" ")].filter(Boolean).join("\n\n");
+    void navigator.clipboard?.writeText(text);
+    setCopiedIndex(clip.index);
+    window.setTimeout(() => setCopiedIndex(null), 1500);
+  }, []);
 
   const esRef = useRef<EventSource | null>(null);
   const finishedRef = useRef(false);
@@ -266,6 +295,7 @@ export default function Home() {
                   file: msg.file,
                   url: msg.url,
                   duration: msg.duration,
+                  hashtags: msg.hashtags ?? [],
                 },
               ];
               next.sort((a, b) => a.index - b.index);
@@ -505,13 +535,28 @@ export default function Home() {
                   <h3 className="clip-title" title={clip.title}>
                     {clip.title}
                   </h3>
-                  <a
-                    className="download-btn"
-                    href={clip.url}
-                    download
-                  >
-                    <DownloadIcon /> Download
-                  </a>
+                  {clip.hashtags.length > 0 && (
+                    <div className="hashtags">
+                      {clip.hashtags.map((tag) => (
+                        <span key={tag} className="hashtag">
+                          {tag}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <div className="clip-actions">
+                    <a className="download-btn" href={clip.url} download>
+                      <DownloadIcon /> Download
+                    </a>
+                    <button
+                      type="button"
+                      className="copy-btn"
+                      onClick={() => copyCaption(clip)}
+                    >
+                      <CopyIcon />
+                      {copiedIndex === clip.index ? "Copied!" : "Copy caption"}
+                    </button>
+                  </div>
                 </div>
               </article>
             ))}

@@ -188,3 +188,15 @@ SELECT coalesce(stage, '(unknown)')      AS stage,
 FROM job_errors
 GROUP BY 1, 2
 ORDER BY occurrences DESC;
+
+
+-- ----- safe patch: 20260619105802_add_clip_hashtags.sql -----
+
+-- SAFE patch: add clip hashtags
+-- Created: 20260619105802
+-- Additive & idempotent ONLY (CREATE ... IF NOT EXISTS, ADD COLUMN IF NOT EXISTS, etc.).
+-- Folded into db/schema/schema.sql by `python scripts/build_schema.py`.
+
+-- e.g. ALTER TABLE jobs ADD COLUMN IF NOT EXISTS note TEXT;
+
+ALTER TABLE clips ADD COLUMN IF NOT EXISTS hashtags TEXT[];

@@ -786,3 +786,51 @@ body {
   color: var(--muted);
   line-height: 1.35;
 }
+
+/* ----- clip hashtags + actions ----- */
+.hashtags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 2px 0 4px;
+}
+.hashtag {
+  font-size: 0.74rem;
+  font-weight: 600;
+  line-height: 1;
+  padding: 5px 8px;
+  border-radius: 999px;
+  color: #c7b8ff;
+  background: rgba(139, 92, 246, 0.12);
+  border: 1px solid rgba(139, 92, 246, 0.28);
+  white-space: nowrap;
+}
+.clip-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: auto;
+}
+.clip-actions .download-btn {
+  flex: 1 1 auto;
+}
+.copy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  padding: 0 12px;
+  height: 38px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--card-strong);
+  color: var(--text);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background 0.16s ease, color 0.16s ease;
+}
+.copy-btn:hover {
+  border-color: var(--violet);
+  color: #fff;
+}

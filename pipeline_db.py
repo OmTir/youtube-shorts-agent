@@ -110,8 +110,8 @@ class Recorder:
         self._exec(
             """
             INSERT INTO clips (job_id, clip_index, title, file_name, url, duration_sec,
-                               width, height)
-            VALUES (%s, %s, %s, %s, %s, %s, 1080, 1920)
+                               width, height, hashtags)
+            VALUES (%s, %s, %s, %s, %s, %s, 1080, 1920, %s)
             ON CONFLICT (job_id, clip_index) DO NOTHING
             """,
             (
@@ -121,6 +121,7 @@ class Recorder:
                 ev.get("file"),
                 ev.get("url"),
                 ev.get("duration"),
+                ev.get("hashtags") or [],
             ),
         )
 
