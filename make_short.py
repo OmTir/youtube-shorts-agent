@@ -20,6 +20,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import urllib.parse
@@ -30,6 +31,24 @@ from pathlib import Path
 import captions_overlay as cap
 import pipeline_db
 from pipeline_web import finalize_hashtags
+
+
+def _load_env() -> None:
+    """Minimal .env loader (no dependency). Reads repo-root .env, then .env.example as fallback."""
+    root = Path(__file__).resolve().parent
+    for name in (".env", ".env.example"):
+        f = root / name
+        if not f.exists():
+            continue
+        for line in f.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            os.environ.setdefault(key.strip(), val.strip())
+
+
+_load_env()
 
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.2:3b")
@@ -276,44 +295,95 @@ def gen_gradient(dur: float, out: Path) -> None:
         )
 
 
+_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko)"
+_REFRAME = "crop=ih*9/16:ih,scale=1080:1920,setsar=1"
+
+
+def _pexels_get(path_qs: str) -> dict:
+    req = urllib.request.Request(
+        "https://api.pexels.com/" + path_qs,
+        headers={"Authorization": PEXELS_API_KEY, "User-Agent": _UA},
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read())
+
+
+def _download(url: str, dest: Path) -> None:
+    req = urllib.request.Request(url, headers={"User-Agent": _UA})
+    with urllib.request.urlopen(req, timeout=90) as resp, open(dest, "wb") as f:
+        shutil.copyfileobj(resp, f)
+
+
+def _broll_video(q: str, per: float, dest: Path) -> bool:
+    data = _pexels_get("videos/search?per_page=3&orientation=portrait&size=medium&query=" + urllib.parse.quote(q))
+    for vid in data.get("videos") or []:
+        mp4s = [vf for vf in vid.get("video_files", []) if vf.get("file_type") == "video/mp4" and vf.get("height")]
+        mp4s.sort(key=lambda vf: vf["height"])
+        pick = next((vf for vf in mp4s if vf["height"] >= 1280), mp4s[-1] if mp4s else None)
+        if not pick:
+            continue
+        raw = dest.with_suffix(".src.mp4")
+        _download(pick["link"], raw)
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(raw), "-t", f"{per:.2f}",
+             "-vf", _REFRAME, "-an", "-r", "30", "-c:v", "libx264", "-preset", "veryfast",
+             "-pix_fmt", "yuv420p", str(dest)],
+            capture_output=True, text=True,
+        )
+        raw.unlink(missing_ok=True)
+        if dest.exists():
+            return True
+    return False
+
+
+def _broll_photo(q: str, per: float, dest: Path) -> bool:
+    data = _pexels_get("v1/search?per_page=3&orientation=portrait&query=" + urllib.parse.quote(q))
+    for photo in data.get("photos") or []:
+        src = photo.get("src", {})
+        link = src.get("portrait") or src.get("large2x") or src.get("original")
+        if not link:
+            continue
+        raw = dest.with_suffix(".src.jpg")
+        _download(link, raw)
+        frames = max(1, int(per * 30))
+        # Ken Burns slow zoom on a still photo.
+        vf = (
+            "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
+            f"zoompan=z='min(zoom+0.0010,1.18)':d={frames}:s=1080x1920:fps=30,setsar=1"
+        )
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-loop", "1", "-i", str(raw),
+             "-t", f"{per:.2f}", "-vf", vf, "-r", "30", "-c:v", "libx264", "-preset", "veryfast",
+             "-pix_fmt", "yuv420p", str(dest)],
+            capture_output=True, text=True,
+        )
+        raw.unlink(missing_ok=True)
+        if dest.exists():
+            return True
+    return False
+
+
 def fetch_broll(queries: list[str], dur: float, outdir: Path) -> Path | None:
     if not PEXELS_API_KEY:
         return None
-    per = max(3.0, dur / max(1, len(queries)))
+    queries = [q for q in queries if q][:5] or ["business technology office"]
+    per = max(3.0, dur / len(queries))
     prepared: list[Path] = []
     for i, q in enumerate(queries):
+        dest = outdir / f"bclip_{i}.mp4"
+        want_video = i % 2 == 0  # alternate videos and photos for variety
         try:
-            url = ("https://api.pexels.com/videos/search?per_page=1&orientation=portrait&size=medium&query="
-                   + urllib.parse.quote(q))
-            req = urllib.request.Request(url, headers={"Authorization": PEXELS_API_KEY})
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                data = json.loads(resp.read())
-            videos = data.get("videos") or []
-            if not videos:
-                continue
-            mp4s = [vf for vf in videos[0]["video_files"] if vf.get("file_type") == "video/mp4"]
-            mp4s.sort(key=lambda vf: vf.get("height", 0))
-            pick = next((vf for vf in mp4s if vf.get("height", 0) >= 1280), mp4s[-1] if mp4s else None)
-            if not pick:
-                continue
-            raw = outdir / f"broll_{i}.mp4"
-            urllib.request.urlretrieve(pick["link"], raw)
-            prep = outdir / f"broll_{i}_p.mp4"
-            subprocess.run(
-                ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(raw),
-                 "-t", f"{per:.2f}", "-vf", "crop=ih*9/16:ih,scale=1080:1920,setsar=1",
-                 "-an", "-r", "30", "-c:v", "libx264", "-preset", "veryfast", str(prep)],
-                capture_output=True, text=True,
-            )
-            if prep.exists():
-                prepared.append(prep)
-            raw.unlink(missing_ok=True)
+            ok = _broll_video(q, per, dest) if want_video else _broll_photo(q, per, dest)
+            if not ok:  # fall back to the other media type
+                ok = _broll_photo(q, per, dest) if want_video else _broll_video(q, per, dest)
+            if ok and dest.exists():
+                prepared.append(dest)
         except Exception as exc:  # noqa: BLE001
             emit({"type": "log", "message": f"B-roll '{q}' skipped: {exc}"})
     if not prepared:
         return None
-    listfile = outdir / "broll_list.txt"
-    # Loop the prepared clips until they cover the full narration.
+
+    # Loop the prepared clips until they cover the full narration; concat (re-encoded for safety).
     seq, total = [], 0.0
     while total < dur:
         for p in prepared:
@@ -321,11 +391,13 @@ def fetch_broll(queries: list[str], dur: float, outdir: Path) -> Path | None:
             total += per
             if total >= dur:
                 break
+    listfile = outdir / "broll_list.txt"
     listfile.write_text("".join(f"file '{p.name}'\n" for p in seq), encoding="utf-8")
     bg = outdir / "bg.mp4"
     subprocess.run(
         ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0",
-         "-i", listfile.name, "-t", f"{dur:.2f}", "-c", "copy", bg.name],
+         "-i", listfile.name, "-t", f"{dur:.2f}", "-r", "30", "-c:v", "libx264",
+         "-preset", "veryfast", "-pix_fmt", "yuv420p", bg.name],
         cwd=str(outdir), capture_output=True, text=True,
     )
     return bg if bg.exists() else None
@@ -362,7 +434,8 @@ def compose(bg: Path, wav: Path, title: str, lines, dur: float, outdir: Path, la
     for ov in overlays:
         cmd += ["-loop", "1", "-i", ov.name]
 
-    fc = "[0:v]scale=1080:1920,setsar=1[v0];"
+    # Slightly darken + saturate the footage so white captions/headline stay readable and "pop".
+    fc = "[0:v]scale=1080:1920,setsar=1,eq=brightness=-0.06:contrast=1.05:saturation=1.12[v0];"
     prev = "v0"
     for idx, ov in enumerate(overlays, start=2):  # inputs: 0=bg, 1=audio, 2..=png overlays
         nxt = f"v{idx}"

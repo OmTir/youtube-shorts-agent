@@ -8,6 +8,7 @@ venv/
 .ruff_cache/
 
 # Secrets & local config
+# All env files (they hold the real API keys) — never committed
 .env
 .env.*
 .claude/settings.local.json
