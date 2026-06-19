@@ -536,12 +536,46 @@ def render(
     return made
 
 
+def probe_duration(path: Path) -> float:
+    """Return the media duration in seconds via ffprobe (0.0 if unknown)."""
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=nokey=1:noprint_wrappers=1", str(path)],
+        capture_output=True, text=True,
+    )
+    try:
+        return float(proc.stdout.strip())
+    except ValueError:
+        return 0.0
+
+
+def time_segment_clips(duration: float, max_clips: int, target: float = 35.0) -> list[tuple[float, float, str]]:
+    """Transcript-free segmentation: evenly spaced ~target-second windows across the video."""
+    if duration <= 3:
+        return []
+    seg = min(target, duration)
+    count = max(1, min(max_clips, int(duration // seg)))
+    clips: list[tuple[float, float, str]] = []
+    for i in range(count):
+        start = i * (duration / count)
+        end = min(start + seg, duration)
+        if end - start >= 3:
+            clips.append((round(start, 2), round(end, 2), f"Clip {i + 1}"))
+    return clips
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Web pipeline orchestrator (emits JSON progress).")
     ap.add_argument("url")
     ap.add_argument("--max-clips", type=int, default=5)
     ap.add_argument("--out", default="output")
     ap.add_argument("--source", default="cli", choices=["cli", "web"])
+    ap.add_argument(
+        "--transcript",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="transcribe for captions + AI highlight selection (use --no-transcript for fast plain clips)",
+    )
     args = ap.parse_args()
 
     job = f"job-{uuid.uuid4().hex[:8]}"
@@ -562,10 +596,21 @@ def main() -> None:
         emit({"type": "progress", "stage": "download", "label": "Starting", "pct": 2})
         source, title = download(args.url, outdir)
         _RECORDER.set_video(title, str(source))
-        segs = transcribe(source)
-        if not segs:
-            fail("Transcription produced no text.")
-        clips = select_highlights(segs, args.max_clips)
+
+        if args.transcript:
+            segs = transcribe(source)
+            if not segs:
+                fail("Transcription produced no text.")
+            clips = select_highlights(segs, args.max_clips)
+        else:
+            # Transcript disabled: skip transcribe + captions, segment evenly by time.
+            emit({"type": "progress", "stage": "highlights", "label": "Segmenting video (no transcript)", "pct": 60})
+            clips = time_segment_clips(probe_duration(source), args.max_clips)
+            if not clips:
+                fail("Could not segment the video into clips.")
+            emit({"type": "progress", "stage": "highlights", "label": f"Prepared {len(clips)} clip(s)", "pct": 64})
+            segs = []
+
         made = render(source, segs, clips, outdir)
         if made == 0:
             fail("No clips could be rendered.")

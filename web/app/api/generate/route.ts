@@ -9,6 +9,7 @@ export async function GET(req: Request): Promise<Response> {
   const { searchParams } = new URL(req.url);
   const url = searchParams.get("url");
   const maxClips = parseInt(searchParams.get("maxClips") ?? "5", 10) || 5;
+  const wantTranscript = searchParams.get("transcript") !== "0";
 
   if (!url) {
     return new Response("Missing 'url' query parameter", { status: 400 });
@@ -39,7 +40,17 @@ export async function GET(req: Request): Promise<Response> {
 
       const child = spawn(
         python,
-        [script, url, "--max-clips", String(maxClips), "--out", "output", "--source", "web"],
+        [
+          script,
+          url,
+          "--max-clips",
+          String(maxClips),
+          "--out",
+          "output",
+          "--source",
+          "web",
+          wantTranscript ? "--transcript" : "--no-transcript",
+        ],
         { cwd: repoRoot },
       );
 

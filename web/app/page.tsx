@@ -161,6 +161,7 @@ function AlertIcon() {
 export default function Home() {
   const [url, setUrl] = useState("");
   const [maxClips, setMaxClips] = useState(5);
+  const [transcript, setTranscript] = useState(true);
 
   const [isRunning, setIsRunning] = useState(false);
   const [jobId, setJobId] = useState<string | null>(null);
@@ -217,7 +218,9 @@ export default function Home() {
       setIsRunning(true);
 
       const es = new EventSource(
-        `/api/generate?url=${encodeURIComponent(url)}&maxClips=${maxClips}`
+        `/api/generate?url=${encodeURIComponent(url)}&maxClips=${maxClips}&transcript=${
+          transcript ? 1 : 0
+        }`
       );
       esRef.current = es;
 
@@ -296,7 +299,7 @@ export default function Home() {
         stopStream();
       };
     },
-    [canSubmit, url, maxClips, stopStream]
+    [canSubmit, url, maxClips, transcript, stopStream]
   );
 
   const stepClips = (delta: number) => {
@@ -388,6 +391,27 @@ export default function Home() {
               </button>
             </div>
           </div>
+
+          <label className={`toggle-row ${transcript ? "is-on" : ""}`}>
+            <input
+              type="checkbox"
+              className="toggle-input"
+              checked={transcript}
+              onChange={(e) => setTranscript(e.target.checked)}
+              disabled={isRunning}
+            />
+            <span className="toggle-box" aria-hidden="true">
+              {transcript && <CheckIcon />}
+            </span>
+            <span className="toggle-text">
+              <span className="toggle-title">Generate transcript &amp; captions</span>
+              <span className="toggle-hint">
+                {transcript
+                  ? "Burns English subtitles and uses AI to pick the best moments."
+                  : "Off — faster, plain clips with no subtitles (split evenly by time)."}
+              </span>
+            </span>
+          </label>
 
           <button type="submit" className="generate-btn" disabled={!canSubmit}>
             {isRunning ? (
