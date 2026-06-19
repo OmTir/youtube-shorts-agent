@@ -423,11 +423,8 @@ def make_background(dur: float, queries: list[str], outdir: Path) -> Path:
 # --------------------------------------------------------------------------- #
 def compose(bg: Path, wav: Path, title: str, lines, dur: float, outdir: Path, lang: str = "en") -> Path:
     emit({"type": "progress", "stage": "render", "label": "Composing the short", "pct": 78})
-    overlays = []
-    hl = cap.build_headline_overlay(title, outdir, "short", dur, lang)
-    if hl:
-        overlays.append(hl)
-    overlays += cap.build_caption_overlays(lines, outdir, "short", lang)
+    # No top headline — only the bottom captions are burned in.
+    overlays = list(cap.build_caption_overlays(lines, outdir, "short", lang))
 
     out = outdir / "short.mp4"
     cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", bg.name, "-i", wav.name]
