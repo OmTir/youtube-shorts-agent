@@ -25,11 +25,22 @@ LINE_SPACING = 16
 STROKE = 6
 BOTTOM_MARGIN = 230       # distance from frame bottom to caption block
 
-_FONT_CANDIDATES = [
-    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-    "/System/Library/Fonts/Supplemental/Arial.ttf",
-    "/System/Library/Fonts/Helvetica.ttc",
-]
+# Per-language fonts (Pillow renders Devanagari acceptably; Arabic is pre-shaped via reshaper+bidi).
+_FONTS = {
+    "en": [
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+    ],
+    "hi": [
+        "/System/Library/Fonts/Supplemental/Devanagari Sangam MN.ttc",
+        "/System/Library/Fonts/Supplemental/DevanagariMT.ttc",
+    ],
+    "ar": [
+        "/System/Library/Fonts/Supplemental/Damascus.ttc",
+        "/System/Library/Fonts/Supplemental/Baghdad.ttc",
+    ],
+}
 
 
 @dataclass
@@ -40,14 +51,47 @@ class Overlay:
     end: float
 
 
-def _load_font(size: int) -> ImageFont.FreeTypeFont:
-    for path in _FONT_CANDIDATES:
+def _load_font(size: int, lang: str = "en") -> ImageFont.FreeTypeFont:
+    for path in _FONTS.get(lang, _FONTS["en"]) + _FONTS["en"]:
         if Path(path).exists():
             try:
                 return ImageFont.truetype(path, size)
             except OSError:
                 continue
     return ImageFont.load_default()
+
+
+_SCRIPT_RANGES = {
+    "hi": [(0x0900, 0x097F)],
+    "ar": [(0x0600, 0x06FF), (0x0750, 0x077F), (0xFB50, 0xFDFF), (0xFE70, 0xFEFF)],
+}
+
+
+def _clean_for_lang(text: str, lang: str) -> str:
+    """Drop characters outside the target script + ASCII (e.g. stray Cyrillic from the LLM),
+    which would otherwise render as tofu boxes."""
+    ranges = _SCRIPT_RANGES.get(lang)
+    if not ranges:
+        return text
+    keep = []
+    for ch in text:
+        o = ord(ch)
+        if ch.isascii() or ch.isspace() or any(a <= o <= b for a, b in ranges):
+            keep.append(ch)
+    return "".join(keep).strip()
+
+
+def _shape(text: str, lang: str) -> str:
+    """Return display-ready text. Arabic needs reshaping (letter joining) + RTL reordering."""
+    if lang == "ar":
+        try:
+            import arabic_reshaper
+            from bidi.algorithm import get_display
+
+            return get_display(arabic_reshaper.reshape(text))
+        except Exception:  # noqa: BLE001
+            return text
+    return text
 
 
 def _wrap(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> list[str]:
@@ -66,10 +110,11 @@ def _wrap(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> list[str]:
     return lines
 
 
-def _render_png(text: str, path: Path) -> int:
+def _render_png(text: str, path: Path, lang: str = "en") -> int:
     """Render `text` (word-wrapped, centered, white w/ black stroke) to a transparent PNG.
     Returns the image height."""
-    font = _load_font(FONT_SIZE)
+    font = _load_font(FONT_SIZE, lang)
+    text = _clean_for_lang(text, lang)
     measure = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
     lines = _wrap(measure, text, font, MAX_TEXT_W)
 
@@ -81,11 +126,12 @@ def _render_png(text: str, path: Path) -> int:
 
     y = STROKE
     for line in lines:
-        w = draw.textlength(line, font=font)
+        shaped = _shape(line, lang)
+        w = draw.textlength(shaped, font=font)
         x = (VIDEO_W - w) / 2
         draw.text(
             (x, y),
-            line,
+            shaped,
             font=font,
             fill=(255, 255, 255, 255),
             stroke_width=STROKE,
@@ -148,8 +194,39 @@ def _layout_headline(words: list[str]):
     return font, space, lines[:HEADLINE_MAX_LINES]  # didn't fit even at smallest
 
 
-def _render_headline_png(text: str, path: Path) -> int:
+def _render_headline_simple(text: str, path: Path, lang: str) -> int:
+    """Single-colour hook title (max 2 lines, auto-shrink) for non-Latin scripts (hi/ar)."""
+    measure = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    font = _load_font(HEADLINE_SIZES[-1], lang)
+    text = _clean_for_lang(text, lang)
+    lines = [text]
+    for size in HEADLINE_SIZES:
+        font = _load_font(size, lang)
+        wrapped = _wrap(measure, text, font, HEADLINE_MAX_W)
+        lines = wrapped[:HEADLINE_MAX_LINES]
+        if len(wrapped) <= HEADLINE_MAX_LINES:
+            break
+    stroke = max(4, round(font.size / 9))
+    ascent, descent = font.getmetrics()
+    line_h = ascent + descent + 12
+    height = line_h * len(lines) + 2 * stroke
+    img = Image.new("RGBA", (VIDEO_W, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    y = stroke
+    for line in lines:
+        shaped = _shape(line, lang)
+        w = draw.textlength(shaped, font=font)
+        draw.text(((VIDEO_W - w) / 2, y), shaped, font=font, fill=HEADLINE_WHITE,
+                  stroke_width=stroke, stroke_fill=(0, 0, 0, 240))
+        y += line_h
+    img.save(path)
+    return height
+
+
+def _render_headline_png(text: str, path: Path, lang: str = "en") -> int:
     """Render a bold uppercase hook title (max 2 lines) with two colour-highlighted words."""
+    if lang != "en":
+        return _render_headline_simple(text, path, lang)
     words = text.upper().split()
     highlight = _pick_highlight_indices(words)
     colors = {idx: HEADLINE_COLORS[k % len(HEADLINE_COLORS)] for k, idx in enumerate(sorted(highlight))}
@@ -181,18 +258,20 @@ def _render_headline_png(text: str, path: Path) -> int:
     return height
 
 
-def build_headline_overlay(title: str, outdir: Path, prefix: str, duration: float) -> Overlay | None:
+def build_headline_overlay(
+    title: str, outdir: Path, prefix: str, duration: float, lang: str = "en"
+) -> Overlay | None:
     """A full-duration hook headline pinned near the top of the clip."""
     title = (title or "").strip()
     if not title:
         return None
     png = outdir / f"{prefix}-headline.png"
-    _render_headline_png(title, png)
+    _render_headline_png(title, png, lang)
     return Overlay(name=png.name, y=HEADLINE_TOP, start=0.0, end=duration)
 
 
 def build_caption_overlays(
-    lines: list[tuple[str, float, float]], outdir: Path, prefix: str
+    lines: list[tuple[str, float, float]], outdir: Path, prefix: str, lang: str = "en"
 ) -> list[Overlay]:
     overlays: list[Overlay] = []
     for k, (text, start, end) in enumerate(lines):
@@ -200,7 +279,7 @@ def build_caption_overlays(
         if not text or end <= start:
             continue
         png = outdir / f"{prefix}-cap-{k}.png"
-        height = _render_png(text, png)
+        height = _render_png(text, png, lang)
         y = VIDEO_H - height - BOTTOM_MARGIN
         overlays.append(Overlay(name=png.name, y=max(0, y), start=start, end=end))
     return overlays

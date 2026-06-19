@@ -38,6 +38,14 @@ PIPER_MODEL = os.environ.get("PIPER_MODEL", "models/piper/en_US-lessac-medium.on
 PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", "")
 PIPER_BIN = str(Path(sys.executable).parent / "piper")
 
+# Voice per language: prefer a Piper model, else macOS `say` voice.
+VOICES = {
+    "en": {"piper": "models/piper/en_US-lessac-medium.onnx", "say": None},
+    "ar": {"piper": "models/piper/ar_JO-kareem-medium.onnx", "say": "Majed"},
+    "hi": {"piper": None, "say": "Lekha"},  # Piper has no Hindi voice; macOS Lekha is good
+}
+LANG_NAMES = {"en": "English", "hi": "Hindi", "ar": "Arabic"}
+
 _RECORDER: "pipeline_db.Recorder | None" = None
 
 
@@ -70,6 +78,8 @@ SCRIPT_SCHEMA = {
 
 SCRIPT_PROMPT = """You are a scriptwriter for faceless short-form videos in the Business / SaaS / AI niche.
 Write a punchy spoken script for a 30-45 second vertical Short about: {topic}
+
+Write the title and EVERY script sentence in {language}.
 
 The "script" field MUST be an array of 6 to 8 spoken sentences (90-120 words total), in order:
 1) a scroll-stopping hook,
@@ -139,17 +149,21 @@ def _narration_from(data: dict) -> str:
     return str(data.get("script") or data.get("narration") or "").strip()
 
 
-def write_script(topic: str) -> dict:
+def write_script(topic: str, lang: str = "en") -> dict:
     emit({"type": "progress", "stage": "script", "label": "Writing script", "pct": 8})
-    data = ollama_json(SCRIPT_PROMPT.format(topic=topic, extra=""), SCRIPT_SCHEMA, temperature=0.6)
+    language = LANG_NAMES.get(lang, "English")
+    data = ollama_json(
+        SCRIPT_PROMPT.format(topic=topic, language=language, extra=""), SCRIPT_SCHEMA, temperature=0.6
+    )
     narration = _narration_from(data)
 
     # The small model sometimes writes too little; nudge once for a fuller script.
-    if len(narration.split()) < 55:
+    if len(narration.split()) < 40:
         emit({"type": "progress", "stage": "script", "label": "Expanding script", "pct": 12})
         data = ollama_json(
             SCRIPT_PROMPT.format(
                 topic=topic,
+                language=language,
                 extra="IMPORTANT: write the FULL 6-8 sentences (90-120 words). Do not stop after one line.",
             ),
             SCRIPT_SCHEMA,
@@ -161,6 +175,11 @@ def write_script(topic: str) -> dict:
         fail("Script had no narration.")
     data["title"] = (data.get("title") or topic).strip()[:80]
     data["narration"] = narration
+    sc = data.get("script")
+    if isinstance(sc, list) and sc:
+        data["script_lines"] = [str(s).strip() for s in sc if str(s).strip()]
+    else:
+        data["script_lines"] = [p.strip() for p in re.split(r"(?<=[.!?।])\s+", narration) if p.strip()]
     if not (data.get("description") or "").strip():
         data["description"] = data["title"]
     emit(
@@ -177,19 +196,24 @@ def write_script(topic: str) -> dict:
 # --------------------------------------------------------------------------- #
 # Stage 2 — voiceover
 # --------------------------------------------------------------------------- #
-def synth_voice(narration: str, out_wav: Path) -> None:
+def synth_voice(narration: str, out_wav: Path, lang: str = "en") -> None:
     emit({"type": "progress", "stage": "voiceover", "label": "Synthesizing voiceover", "pct": 24})
-    if Path(PIPER_MODEL).exists() and Path(PIPER_BIN).exists():
+    voice = VOICES.get(lang, VOICES["en"])
+    piper_model = voice.get("piper")
+    if piper_model and Path(piper_model).exists() and Path(PIPER_BIN).exists():
         proc = subprocess.run(
-            [PIPER_BIN, "-m", PIPER_MODEL, "-f", str(out_wav)],
+            [PIPER_BIN, "-m", piper_model, "-f", str(out_wav)],
             input=narration, capture_output=True, text=True,
         )
         if proc.returncode == 0 and out_wav.exists():
             return
         emit({"type": "log", "message": "Piper failed — falling back to macOS 'say'."})
-    # Fallback: macOS `say`
+    # macOS `say` (used directly for languages without a Piper voice, e.g. Hindi).
+    say_cmd = ["say"]
+    if voice.get("say"):
+        say_cmd += ["-v", voice["say"]]
     aiff = out_wav.with_suffix(".aiff")
-    subprocess.run(["say", "-o", str(aiff), narration], check=True)
+    subprocess.run(say_cmd + ["-o", str(aiff), narration], check=True)
     subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(aiff), str(out_wav)], check=True)
     aiff.unlink(missing_ok=True)
 
@@ -209,17 +233,21 @@ def audio_duration(path: Path) -> float:
 # --------------------------------------------------------------------------- #
 # Stage 3 — caption timing (Whisper on our own clean voiceover)
 # --------------------------------------------------------------------------- #
-def caption_lines(wav: Path, total: float) -> list[tuple[str, float, float]]:
-    from faster_whisper import WhisperModel
-
-    emit({"type": "progress", "stage": "captions", "label": "Timing captions", "pct": 40})
-    model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
-    segments, _ = model.transcribe(str(wav), word_timestamps=True)
+def caption_lines(sentences: list[str], total: float) -> list[tuple[str, float, float]]:
+    """Caption from the KNOWN script text (correct in any language), timed proportionally to
+    each sentence's length. Avoids re-transcribing the TTS (which garbles non-English)."""
+    emit({"type": "progress", "stage": "captions", "label": "Timing captions", "pct": 44})
+    sentences = [s.strip() for s in sentences if s and s.strip()]
+    if not sentences:
+        return []
+    weights = [max(1, len(s)) for s in sentences]
+    total_w = sum(weights)
     lines: list[tuple[str, float, float]] = []
-    for s in segments:
-        text = s.text.strip()
-        if text:
-            lines.append((text, max(0.0, s.start), min(total, s.end)))
+    t = 0.0
+    for s, w in zip(sentences, weights):
+        seg = total * (w / total_w)
+        lines.append((s, round(t, 2), round(min(total, t + seg), 2)))
+        t += seg
     emit({"type": "progress", "stage": "captions", "label": "Captions ready", "pct": 52})
     return lines
 
@@ -321,13 +349,13 @@ def make_background(dur: float, queries: list[str], outdir: Path) -> Path:
 # --------------------------------------------------------------------------- #
 # Stage 5 — compose
 # --------------------------------------------------------------------------- #
-def compose(bg: Path, wav: Path, title: str, lines, dur: float, outdir: Path) -> Path:
+def compose(bg: Path, wav: Path, title: str, lines, dur: float, outdir: Path, lang: str = "en") -> Path:
     emit({"type": "progress", "stage": "render", "label": "Composing the short", "pct": 78})
     overlays = []
-    hl = cap.build_headline_overlay(title, outdir, "short", dur)
+    hl = cap.build_headline_overlay(title, outdir, "short", dur, lang)
     if hl:
         overlays.append(hl)
-    overlays += cap.build_caption_overlays(lines, outdir, "short")
+    overlays += cap.build_caption_overlays(lines, outdir, "short", lang)
 
     out = outdir / "short.mp4"
     cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", bg.name, "-i", wav.name]
@@ -362,6 +390,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Generate an original faceless Short from a topic.")
     ap.add_argument("--topic", default="", help="exact topic; if omitted, one is auto-picked for --niche")
     ap.add_argument("--niche", default="Business/SaaS/AI")
+    ap.add_argument("--lang", default="en", choices=["en", "hi", "ar"], help="voiceover/script/caption language")
     ap.add_argument("--out", default="output")
     ap.add_argument("--source", default="cli", choices=["cli", "web"])
     args = ap.parse_args()
@@ -382,16 +411,16 @@ def main() -> None:
             topic = pick_topic(args.niche)
         _RECORDER.set_video(topic, None)
 
-        script = write_script(topic)
+        script = write_script(topic, args.lang)
         wav = outdir / "voice.wav"
-        synth_voice(script["narration"], wav)
+        synth_voice(script["narration"], wav, args.lang)
         dur = audio_duration(wav)
         if dur <= 0:
             fail("Voiceover produced no audio.")
 
-        lines = caption_lines(wav, dur)
+        lines = caption_lines(script["script_lines"], dur)
         bg = make_background(dur, script.get("broll_queries") or [], outdir)
-        short = compose(bg, wav, script["title"], lines, dur, outdir)
+        short = compose(bg, wav, script["title"], lines, dur, outdir, args.lang)
 
         tags = finalize_hashtags([str(t) for t in (script.get("hashtags") or [])])
         # Ready-to-post caption file (title, optional description, hashtags).

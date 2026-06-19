@@ -200,6 +200,7 @@ export default function Home() {
   const [mode, setMode] = useState<Mode>("clip");
   const [url, setUrl] = useState("");
   const [topic, setTopic] = useState("");
+  const [lang, setLang] = useState("en");
   const [maxClips, setMaxClips] = useState(5);
   const [transcript, setTranscript] = useState(true);
   const [headline, setHeadline] = useState(true);
@@ -271,7 +272,7 @@ export default function Home() {
 
       const endpoint =
         mode === "create"
-          ? `/api/generate?mode=create&topic=${encodeURIComponent(topic)}`
+          ? `/api/generate?mode=create&topic=${encodeURIComponent(topic)}&lang=${lang}`
           : `/api/generate?url=${encodeURIComponent(url)}&maxClips=${maxClips}&transcript=${
               transcript ? 1 : 0
             }&headline=${headline ? 1 : 0}`;
@@ -354,7 +355,7 @@ export default function Home() {
         stopStream();
       };
     },
-    [canSubmit, mode, url, topic, maxClips, transcript, headline, STAGES, stopStream]
+    [canSubmit, mode, url, topic, lang, maxClips, transcript, headline, STAGES, stopStream]
   );
 
   const stepClips = (delta: number) => {
@@ -471,19 +472,32 @@ export default function Home() {
             </div>
           </div>
           ) : (
-          <div className="input-wrap">
-            <span className="input-icon">
-              <SparkIcon />
-            </span>
-            <input
-              type="text"
-              placeholder="Topic — e.g. 3 AI tools every founder should use"
-              value={topic}
-              onChange={(e) => setTopic(e.target.value)}
+          <div className="forge-row">
+            <div className="input-wrap">
+              <span className="input-icon">
+                <SparkIcon />
+              </span>
+              <input
+                type="text"
+                placeholder="Topic — e.g. 3 AI tools every founder should use"
+                value={topic}
+                onChange={(e) => setTopic(e.target.value)}
+                disabled={isRunning}
+                aria-label="Short topic"
+                spellCheck={false}
+              />
+            </div>
+            <select
+              className="lang-select"
+              value={lang}
+              onChange={(e) => setLang(e.target.value)}
               disabled={isRunning}
-              aria-label="Short topic"
-              spellCheck={false}
-            />
+              aria-label="Voiceover language"
+            >
+              <option value="en">English</option>
+              <option value="hi">Hindi</option>
+              <option value="ar">Arabic</option>
+            </select>
           </div>
           )}
 

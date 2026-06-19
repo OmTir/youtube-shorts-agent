@@ -868,3 +868,25 @@ body {
 .mode-btn:disabled {
   cursor: default;
 }
+
+/* ----- language select (create mode) ----- */
+.lang-select {
+  flex: 0 0 auto;
+  min-width: 120px;
+  padding: 0 14px;
+  height: 52px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  font-size: 0.95rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.lang-select:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+.lang-select:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
+}

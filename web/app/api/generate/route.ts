@@ -10,6 +10,8 @@ export async function GET(req: Request): Promise<Response> {
   const mode = searchParams.get("mode") === "create" ? "create" : "clip";
   const url = searchParams.get("url");
   const topic = searchParams.get("topic")?.trim() ?? "";
+  const langParam = searchParams.get("lang") ?? "en";
+  const lang = ["en", "hi", "ar"].includes(langParam) ? langParam : "en";
   const maxClips = parseInt(searchParams.get("maxClips") ?? "5", 10) || 5;
   const wantTranscript = searchParams.get("transcript") !== "0";
   const wantHeadline = searchParams.get("headline") !== "0";
@@ -26,7 +28,7 @@ export async function GET(req: Request): Promise<Response> {
   const script = path.join(repoRoot, mode === "create" ? "make_short.py" : "pipeline_web.py");
   const scriptArgs =
     mode === "create"
-      ? [script, "--topic", topic, "--out", "output", "--source", "web"]
+      ? [script, "--topic", topic, "--lang", lang, "--out", "output", "--source", "web"]
       : [
           script,
           url as string,

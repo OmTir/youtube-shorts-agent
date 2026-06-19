@@ -15,3 +15,5 @@ ruff
 #   ollama  -> brew install ollama      (local LLM runtime)
 #   model   -> ollama pull qwen3:8b     (highlight-selection LLM)
 piper-tts        # local neural text-to-speech for faceless voiceovers
+arabic-reshaper  # shape Arabic text for correct burned captions (no libraqm)
+python-bidi      # right-to-left ordering for Arabic captions
