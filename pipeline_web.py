@@ -467,19 +467,8 @@ def clip_caption_lines(
     return lines
 
 
-def render_with_overlays(
-    source: Path,
-    start: float,
-    dur: float,
-    lines: list[tuple[str, float, float]],
-    out: Path,
-    cwd: Path,
-    prefix: str,
-) -> bool:
-    """Burn captions via Pillow-rendered PNGs composited with ffmpeg's overlay filter."""
-    from captions_overlay import build_caption_overlays
-
-    overlays = build_caption_overlays(lines, cwd, prefix)
+def render_overlays(source: Path, start: float, dur: float, overlays: list, out: Path, cwd: Path) -> bool:
+    """Composite a prebuilt list of PNG Overlays (headline + captions) with ffmpeg's overlay filter."""
     if not overlays:
         return False
 
@@ -517,17 +506,12 @@ def render(
     segs: list[Seg],
     clips: list[Highlight],
     outdir: Path,
+    headline: bool = True,
 ) -> int:
     n = len(clips)
     made = 0
-    if captions_supported():
-        caps_mode = "libass"
-    elif overlay_captions_available():
-        caps_mode = "overlay"
-    else:
-        caps_mode = "none"
-    if caps_mode == "none":
-        emit({"type": "log", "message": "No caption renderer available — clips will have no captions."})
+    overlay_ok = overlay_captions_available()  # Pillow present → can render PNG overlays
+    caps_mode = "overlay" if overlay_ok else ("libass" if captions_supported() else "none")
 
     for i, h in enumerate(clips, start=1):
         start, end, title = h.start, h.end, h.title
@@ -545,10 +529,20 @@ def render(
         dur = end - start
         lines = clip_caption_lines(segs, start, end, dur)
 
-        # Try the captioned render for this mode; always fall back to a plain reframe.
         ok = False
-        if caps_mode == "overlay" and lines:
-            ok = render_with_overlays(source, start, dur, lines, out, outdir, f"clip-{i}")
+        if overlay_ok:
+            # Build PNG overlays: catchy headline on top + timed captions at bottom.
+            from captions_overlay import build_caption_overlays, build_headline_overlay
+
+            overlays = []
+            if headline:
+                hl = build_headline_overlay(title, outdir, f"clip-{i}", dur)
+                if hl:
+                    overlays.append(hl)
+            if caps_mode == "overlay" and lines:
+                overlays += build_caption_overlays(lines, outdir, f"clip-{i}")
+            if overlays:
+                ok = render_overlays(source, start, dur, overlays, out, outdir)
         elif caps_mode == "libass" and lines:
             srt_path = outdir / f"clip-{i}.srt"
             if write_clip_srt(segs, start, end, srt_path):
@@ -619,6 +613,12 @@ def main() -> None:
         default=True,
         help="transcribe for captions + AI highlight selection (use --no-transcript for fast plain clips)",
     )
+    ap.add_argument(
+        "--headline",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="burn the catchy title as a big hook headline on top of each clip",
+    )
     args = ap.parse_args()
 
     job = f"job-{uuid.uuid4().hex[:8]}"
@@ -654,7 +654,7 @@ def main() -> None:
             emit({"type": "progress", "stage": "highlights", "label": f"Prepared {len(clips)} clip(s)", "pct": 64})
             segs = []
 
-        made = render(source, segs, clips, outdir)
+        made = render(source, segs, clips, outdir, headline=args.headline)
         if made == 0:
             fail("No clips could be rendered.")
         emit({"type": "done", "count": made})

@@ -10,6 +10,7 @@ export async function GET(req: Request): Promise<Response> {
   const url = searchParams.get("url");
   const maxClips = parseInt(searchParams.get("maxClips") ?? "5", 10) || 5;
   const wantTranscript = searchParams.get("transcript") !== "0";
+  const wantHeadline = searchParams.get("headline") !== "0";
 
   if (!url) {
     return new Response("Missing 'url' query parameter", { status: 400 });
@@ -50,6 +51,7 @@ export async function GET(req: Request): Promise<Response> {
           "--source",
           "web",
           wantTranscript ? "--transcript" : "--no-transcript",
+          wantHeadline ? "--headline" : "--no-headline",
         ],
         { cwd: repoRoot },
       );

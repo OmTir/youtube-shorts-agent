@@ -183,6 +183,7 @@ export default function Home() {
   const [url, setUrl] = useState("");
   const [maxClips, setMaxClips] = useState(5);
   const [transcript, setTranscript] = useState(true);
+  const [headline, setHeadline] = useState(true);
 
   const [isRunning, setIsRunning] = useState(false);
   const [jobId, setJobId] = useState<string | null>(null);
@@ -249,7 +250,7 @@ export default function Home() {
       const es = new EventSource(
         `/api/generate?url=${encodeURIComponent(url)}&maxClips=${maxClips}&transcript=${
           transcript ? 1 : 0
-        }`
+        }&headline=${headline ? 1 : 0}`
       );
       esRef.current = es;
 
@@ -329,7 +330,7 @@ export default function Home() {
         stopStream();
       };
     },
-    [canSubmit, url, maxClips, transcript, stopStream]
+    [canSubmit, url, maxClips, transcript, headline, stopStream]
   );
 
   const stepClips = (delta: number) => {
@@ -439,6 +440,27 @@ export default function Home() {
                 {transcript
                   ? "Burns English subtitles and uses AI to pick the best moments."
                   : "Off — faster, plain clips with no subtitles (split evenly by time)."}
+              </span>
+            </span>
+          </label>
+
+          <label className={`toggle-row ${headline ? "is-on" : ""}`}>
+            <input
+              type="checkbox"
+              className="toggle-input"
+              checked={headline}
+              onChange={(e) => setHeadline(e.target.checked)}
+              disabled={isRunning}
+            />
+            <span className="toggle-box" aria-hidden="true">
+              {headline && <CheckIcon />}
+            </span>
+            <span className="toggle-text">
+              <span className="toggle-title">Catchy headline on video</span>
+              <span className="toggle-hint">
+                {headline
+                  ? "Burns the AI title as a big hook across the top of each clip."
+                  : "Off — no title text baked onto the video."}
               </span>
             </span>
           </label>

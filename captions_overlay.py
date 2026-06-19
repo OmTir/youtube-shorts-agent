@@ -96,6 +96,50 @@ def _render_png(text: str, path: Path) -> int:
     return height
 
 
+HEADLINE_FONT_SIZE = 74
+HEADLINE_TOP = 120          # px from the top of the 1080x1920 frame
+HEADLINE_STROKE = 8
+
+
+def _render_headline_png(text: str, path: Path) -> int:
+    """Render a big, bold, uppercase hook title (centered, white w/ heavy black stroke)."""
+    font = _load_font(HEADLINE_FONT_SIZE)
+    measure = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    lines = _wrap(measure, text.upper(), font, VIDEO_W - 90)[:3]  # at most 3 lines
+
+    ascent, descent = font.getmetrics()
+    line_h = ascent + descent + 12
+    height = line_h * len(lines) + 2 * HEADLINE_STROKE
+    img = Image.new("RGBA", (VIDEO_W, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    y = HEADLINE_STROKE
+    for line in lines:
+        w = draw.textlength(line, font=font)
+        x = (VIDEO_W - w) / 2
+        draw.text(
+            (x, y),
+            line,
+            font=font,
+            fill=(255, 255, 255, 255),
+            stroke_width=HEADLINE_STROKE,
+            stroke_fill=(0, 0, 0, 240),
+        )
+        y += line_h
+    img.save(path)
+    return height
+
+
+def build_headline_overlay(title: str, outdir: Path, prefix: str, duration: float) -> Overlay | None:
+    """A full-duration hook headline pinned near the top of the clip."""
+    title = (title or "").strip()
+    if not title:
+        return None
+    png = outdir / f"{prefix}-headline.png"
+    _render_headline_png(title, png)
+    return Overlay(name=png.name, y=HEADLINE_TOP, start=0.0, end=duration)
+
+
 def build_caption_overlays(
     lines: list[tuple[str, float, float]], outdir: Path, prefix: str
 ) -> list[Overlay]:
