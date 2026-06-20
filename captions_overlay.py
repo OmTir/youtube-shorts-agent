@@ -29,6 +29,7 @@ FONT_SIZE = 56
 LINE_SPACING = 16
 STROKE = 6
 BOTTOM_MARGIN = 230       # distance from frame bottom to caption block
+TOP_MARGIN = 260          # distance from frame top to caption block (pos="top")
 
 # Per-language fonts (Pillow renders Devanagari acceptably; Arabic is pre-shaped via reshaper+bidi).
 _FONTS = {
@@ -279,7 +280,8 @@ def build_headline_overlay(
 
 
 def build_caption_overlays(
-    lines: list[tuple[str, float, float]], outdir: Path, prefix: str, lang: str = "en"
+    lines: list[tuple[str, float, float]], outdir: Path, prefix: str, lang: str = "en",
+    pos: str = "bottom",
 ) -> list[Overlay]:
     overlays: list[Overlay] = []
     for k, (text, start, end) in enumerate(lines):
@@ -288,6 +290,6 @@ def build_caption_overlays(
             continue
         png = outdir / f"{prefix}-cap-{k}.png"
         height = _render_png(text, png, lang)
-        y = VIDEO_H - height - BOTTOM_MARGIN
+        y = TOP_MARGIN if pos == "top" else VIDEO_H - height - BOTTOM_MARGIN
         overlays.append(Overlay(name=png.name, y=max(0, y), start=start, end=end))
     return overlays
