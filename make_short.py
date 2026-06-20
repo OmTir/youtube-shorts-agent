@@ -190,8 +190,8 @@ def _ollama_generate(prompt: str, schema: dict, temperature: float, model: str |
     return None
 
 
-def ollama_json(prompt: str, schema: dict, temperature: float = 0.6) -> dict:
-    out = _ollama_generate(prompt, schema, temperature)
+def ollama_json(prompt: str, schema: dict, temperature: float = 0.6, model: str | None = None) -> dict:
+    out = _ollama_generate(prompt, schema, temperature, model=model)
     if out is None:
         fail(f"Could not get a usable response from Ollama at {OLLAMA_HOST}. Is `ollama serve` running?")
     return out  # type: ignore[return-value]
@@ -247,10 +247,14 @@ def write_script(topic: str, lang: str = "en") -> dict:
     emit({"type": "progress", "stage": "script", "label": "Writing script", "pct": 8})
     language = LANG_NAMES.get(lang, "English")
     rules = SCRIPT_RULES.get(lang, "")
+    # Hybrid: English uses the fast default model; non-English uses the (stronger) translate model
+    # for better native grammar — only matters when OLLAMA_TRANSLATE_MODEL differs from OLLAMA_MODEL.
+    gen_model = TRANSLATE_MODEL if lang != "en" else None
     data = ollama_json(
         SCRIPT_PROMPT.format(topic=topic, language=language, script_rules=rules, extra=""),
         SCRIPT_SCHEMA,
         temperature=0.6,
+        model=gen_model,
     )
     narration = _narration_from(data)
 
@@ -266,6 +270,7 @@ def write_script(topic: str, lang: str = "en") -> dict:
             ),
             SCRIPT_SCHEMA,
             temperature=0.7,
+            model=gen_model,
         )
         narration = _narration_from(data) or narration
 
@@ -287,6 +292,7 @@ def write_script(topic: str, lang: str = "en") -> dict:
                 ),
                 SCRIPT_SCHEMA,
                 temperature=0.5,
+                model=gen_model,
             )
             narration = _narration_from(data) or narration
 
