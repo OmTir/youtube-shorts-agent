@@ -154,13 +154,16 @@ def _ollama_generate(prompt: str, schema: dict, temperature: float, model: str |
     """Call Ollama and parse its JSON response. Returns None on any failure (never exits) so
     optional callers (e.g. b-roll keywords) can fall back gracefully."""
     mdl = model or OLLAMA_MODEL
+    options = {"temperature": temperature}
+    if os.environ.get("OLLAMA_CPU") == "1":  # GPU works on macOS 26+; set this only to force CPU
+        options["num_gpu"] = 0
     body = json.dumps(
         {
             "model": mdl,
             "prompt": prompt,
             "stream": False,
             "format": schema,
-            "options": {"num_gpu": 0, "temperature": temperature},
+            "options": options,
             **({"think": False} if mdl.startswith("qwen3") else {}),
         }
     ).encode()

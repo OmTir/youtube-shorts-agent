@@ -64,11 +64,14 @@ def ollama_generate(prompt: str, fmt: dict | str | None = None, temperature: flo
     """Call the local Ollama HTTP API. num_gpu=0 forces CPU — the Metal backend in this
     Ventura-compatible Ollama build (0.30.10) crashes (GGML_ASSERT(buf_dst), llama.cpp #17869).
     Pass `fmt` (a JSON schema) to force structured JSON output."""
+    options: dict = {"temperature": temperature}
+    if os.environ.get("OLLAMA_CPU") == "1":  # GPU works on macOS 26+; set this only to force CPU
+        options["num_gpu"] = 0
     body: dict = {
         "model": OLLAMA_MODEL,
         "prompt": prompt,
         "stream": False,
-        "options": {"num_gpu": 0, "temperature": temperature},
+        "options": options,
     }
     if OLLAMA_MODEL.startswith("qwen3"):  # reasoning model — try to suppress thinking
         body["think"] = False
