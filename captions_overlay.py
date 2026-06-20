@@ -15,7 +15,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, features
+
+# raqm (HarfBuzz) lets Pillow shape complex scripts (Devanagari i-matra reordering, Arabic
+# joining + bidi) natively. If present we render text as-is; otherwise we fall back to manual
+# Arabic reshaping (and Hindi may mis-shape).
+_RAQM = features.check("raqm")
 
 VIDEO_W = 1080
 VIDEO_H = 1920
@@ -82,7 +87,10 @@ def _clean_for_lang(text: str, lang: str) -> str:
 
 
 def _shape(text: str, lang: str) -> str:
-    """Return display-ready text. Arabic needs reshaping (letter joining) + RTL reordering."""
+    """Return display-ready text. With raqm, Pillow shapes everything itself. Without it,
+    Arabic still needs manual reshaping (letter joining) + RTL reordering."""
+    if _RAQM:
+        return text
     if lang == "ar":
         try:
             import arabic_reshaper

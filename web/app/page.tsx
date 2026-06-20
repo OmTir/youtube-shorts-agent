@@ -14,7 +14,7 @@ type Stage =
   | "captions"
   | "visuals";
 
-type Mode = "clip" | "create";
+type Mode = "clip" | "create" | "script";
 
 type StageStatus = "pending" | "active" | "done";
 
@@ -200,11 +200,14 @@ export default function Home() {
   const [mode, setMode] = useState<Mode>("clip");
   const [url, setUrl] = useState("");
   const [topic, setTopic] = useState("");
+  const [script, setScript] = useState("");
+  const [scriptTitle, setScriptTitle] = useState("");
+  const [broll, setBroll] = useState("");
   const [lang, setLang] = useState("en");
   const [maxClips, setMaxClips] = useState(5);
   const [transcript, setTranscript] = useState(true);
 
-  const STAGES = mode === "create" ? CREATE_STAGES : CLIP_STAGES;
+  const STAGES = mode === "clip" ? CLIP_STAGES : CREATE_STAGES;
 
   const [isRunning, setIsRunning] = useState(false);
   const [jobId, setJobId] = useState<string | null>(null);
@@ -230,7 +233,10 @@ export default function Home() {
 
   const urlValid = useMemo(() => looksLikeUrl(url), [url]);
   const topicValid = topic.trim().length >= 3;
-  const canSubmit = (mode === "clip" ? urlValid : topicValid) && !isRunning;
+  const scriptValid = script.trim().length >= 10;
+  const inputValid =
+    mode === "clip" ? urlValid : mode === "create" ? topicValid : scriptValid;
+  const canSubmit = inputValid && !isRunning;
 
   const stageStatus = useCallback(
     (stage: Stage): StageStatus => {
@@ -272,6 +278,12 @@ export default function Home() {
       const endpoint =
         mode === "create"
           ? `/api/generate?mode=create&topic=${encodeURIComponent(topic)}&lang=${lang}`
+          : mode === "script"
+          ? `/api/generate?mode=script&script=${encodeURIComponent(
+              script
+            )}&title=${encodeURIComponent(scriptTitle)}&broll=${encodeURIComponent(
+              broll
+            )}&lang=${lang}`
           : `/api/generate?url=${encodeURIComponent(url)}&maxClips=${maxClips}&transcript=${
               transcript ? 1 : 0
             }`;
@@ -354,7 +366,20 @@ export default function Home() {
         stopStream();
       };
     },
-    [canSubmit, mode, url, topic, lang, maxClips, transcript, STAGES, stopStream]
+    [
+      canSubmit,
+      mode,
+      url,
+      topic,
+      script,
+      scriptTitle,
+      broll,
+      lang,
+      maxClips,
+      transcript,
+      STAGES,
+      stopStream,
+    ]
   );
 
   const stepClips = (delta: number) => {
@@ -417,6 +442,16 @@ export default function Home() {
             >
               Create from topic
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === "script"}
+              className={`mode-btn ${mode === "script" ? "is-active" : ""}`}
+              onClick={() => setMode("script")}
+              disabled={isRunning}
+            >
+              From script
+            </button>
           </div>
 
           {mode === "clip" ? (
@@ -470,7 +505,7 @@ export default function Home() {
               </button>
             </div>
           </div>
-          ) : (
+          ) : mode === "create" ? (
           <div className="forge-row">
             <div className="input-wrap">
               <span className="input-icon">
@@ -497,6 +532,60 @@ export default function Home() {
               <option value="hi">Hindi</option>
               <option value="ar">Arabic</option>
             </select>
+          </div>
+          ) : (
+          <div className="script-fields">
+            <textarea
+              className="script-textarea"
+              placeholder="Paste your script here — it's read aloud and shown as captions, word for word."
+              value={script}
+              onChange={(e) => setScript(e.target.value)}
+              disabled={isRunning}
+              aria-label="Video script"
+              rows={6}
+              spellCheck={false}
+            />
+            <div className="forge-row">
+              <div className="input-wrap">
+                <span className="input-icon">
+                  <SparkIcon />
+                </span>
+                <input
+                  type="text"
+                  placeholder="Title (optional)"
+                  value={scriptTitle}
+                  onChange={(e) => setScriptTitle(e.target.value)}
+                  disabled={isRunning}
+                  aria-label="Video title"
+                  spellCheck={false}
+                />
+              </div>
+              <select
+                className="lang-select"
+                value={lang}
+                onChange={(e) => setLang(e.target.value)}
+                disabled={isRunning}
+                aria-label="Voiceover language"
+              >
+                <option value="en">English</option>
+                <option value="hi">Hindi</option>
+                <option value="ar">Arabic</option>
+              </select>
+            </div>
+            <div className="input-wrap">
+              <span className="input-icon">
+                <LinkIcon />
+              </span>
+              <input
+                type="text"
+                placeholder="B-roll keywords (optional, English) — e.g. city skyline, typing laptop"
+                value={broll}
+                onChange={(e) => setBroll(e.target.value)}
+                disabled={isRunning}
+                aria-label="B-roll keywords"
+                spellCheck={false}
+              />
+            </div>
           </div>
           )}
 
@@ -530,11 +619,12 @@ export default function Home() {
             {isRunning ? (
               <>
                 <span className="spinner" />{" "}
-                {mode === "create" ? "Creating short…" : "Forging shorts…"}
+                {mode === "clip" ? "Forging shorts…" : "Creating short…"}
               </>
             ) : (
               <>
-                <SparkIcon /> {mode === "create" ? "Create Short" : "Generate Shorts"}
+                <SparkIcon />{" "}
+                {mode === "clip" ? "Generate Shorts" : "Create Short"}
               </>
             )}
           </button>
@@ -546,6 +636,13 @@ export default function Home() {
             <p className="hint">
               Original AI-scripted voiceover Short — no copyright issues. Best for
               Business / SaaS / AI tips.
+            </p>
+          )}
+          {mode === "script" && (
+            <p className="hint">
+              Your script, read aloud with captions over cinematic stock b-roll — spoken in the
+              language you pick (auto-translated if your script is in another language). Leave
+              keywords blank and we&apos;ll choose visuals for you.
             </p>
           )}
         </form>

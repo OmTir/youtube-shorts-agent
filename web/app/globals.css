@@ -274,6 +274,34 @@ body {
   color: var(--faint);
 }
 
+.script-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.script-textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 140px;
+  padding: 14px 16px;
+  background: rgba(0, 0, 0, 0.25);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  font-size: 1rem;
+  line-height: 1.5;
+  font-family: inherit;
+  outline: none;
+  transition: border-color 0.2s, box-shadow 0.2s;
+}
+.script-textarea:focus {
+  border-color: rgba(139, 92, 246, 0.6);
+  box-shadow: 0 0 0 4px rgba(139, 92, 246, 0.16);
+}
+.script-textarea::placeholder {
+  color: var(--faint);
+}
+
 .stepper {
   display: flex;
   align-items: center;

@@ -7,9 +7,14 @@ export const dynamic = "force-dynamic";
 // Streams the Python pipeline's JSON progress lines to the browser as Server-Sent Events.
 export async function GET(req: Request): Promise<Response> {
   const { searchParams } = new URL(req.url);
-  const mode = searchParams.get("mode") === "create" ? "create" : "clip";
+  const modeParam = searchParams.get("mode");
+  const mode =
+    modeParam === "create" ? "create" : modeParam === "script" ? "script" : "clip";
   const url = searchParams.get("url");
   const topic = searchParams.get("topic")?.trim() ?? "";
+  const scriptText = searchParams.get("script")?.trim() ?? "";
+  const title = searchParams.get("title")?.trim() ?? "";
+  const broll = searchParams.get("broll")?.trim() ?? "";
   const langParam = searchParams.get("lang") ?? "en";
   const lang = ["en", "hi", "ar"].includes(langParam) ? langParam : "en";
   const maxClips = parseInt(searchParams.get("maxClips") ?? "5", 10) || 5;
@@ -21,13 +26,31 @@ export async function GET(req: Request): Promise<Response> {
   if (mode === "create" && topic.length < 3) {
     return new Response("Missing or too-short 'topic' query parameter", { status: 400 });
   }
+  if (mode === "script" && scriptText.length < 10) {
+    return new Response("Missing or too-short 'script' query parameter", { status: 400 });
+  }
 
   const repoRoot = path.resolve(process.cwd(), "..");
   const python = path.join(repoRoot, "venv", "bin", "python");
-  const script = path.join(repoRoot, mode === "create" ? "make_short.py" : "pipeline_web.py");
+  const pyFile = mode === "clip" ? "pipeline_web.py" : "make_short.py";
+  const script = path.join(repoRoot, pyFile);
   const scriptArgs =
     mode === "create"
       ? [script, "--topic", topic, "--lang", lang, "--out", "output", "--source", "web"]
+      : mode === "script"
+      ? [
+          script,
+          "--script",
+          scriptText,
+          "--lang",
+          lang,
+          ...(title ? ["--title", title] : []),
+          ...(broll ? ["--broll", broll] : []),
+          "--out",
+          "output",
+          "--source",
+          "web",
+        ]
       : [
           script,
           url as string,

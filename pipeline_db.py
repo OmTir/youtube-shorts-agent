@@ -66,6 +66,8 @@ class Recorder:
         try:
             if t == "progress":
                 self._progress(ev.get("stage"), ev.get("pct"), ev.get("label"))
+            elif t == "transcript":
+                self._transcript(ev)
             elif t == "clip":
                 self._clip(ev)
             elif t == "done":
@@ -104,6 +106,31 @@ class Recorder:
         self._exec(
             "UPDATE job_stages SET pct=%s, message=%s WHERE job_id=%s AND stage=%s",
             (pct, message, self.job_id, stage),
+        )
+
+    def _transcript(self, ev: dict[str, Any]) -> None:
+        """Store the exact spoken/caption text for a short so its script (e.g. Hindi grammar)
+        can be reviewed afterwards. Keyed by job (video) + clip_index (short)."""
+        narration = ev.get("narration") or ""
+        lines = [str(s) for s in (ev.get("lines") or [])]
+        self._exec(
+            """
+            INSERT INTO clip_transcripts (job_id, clip_index, lang, title, narration, lines,
+                                          word_count)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (job_id, clip_index) DO UPDATE SET
+                lang = EXCLUDED.lang, title = EXCLUDED.title, narration = EXCLUDED.narration,
+                lines = EXCLUDED.lines, word_count = EXCLUDED.word_count
+            """,
+            (
+                self.job_id,
+                ev.get("index", 1),
+                ev.get("lang") or "en",
+                ev.get("title"),
+                narration,
+                lines,
+                len(narration.split()),
+            ),
         )
 
     def _clip(self, ev: dict[str, Any]) -> None:

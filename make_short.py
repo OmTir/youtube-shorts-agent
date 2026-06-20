@@ -52,6 +52,9 @@ _load_env()
 
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.2:3b")
+# Translation (script mode) benefits from a stronger multilingual model; opt in via env, e.g.
+# OLLAMA_TRANSLATE_MODEL=qwen3:8b for better Hindi grammar (slower on low-RAM machines).
+TRANSLATE_MODEL = os.environ.get("OLLAMA_TRANSLATE_MODEL", OLLAMA_MODEL)
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "tiny")
 PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", "")
 PIPER_BIN = str(Path(sys.executable).parent / "piper")
@@ -110,7 +113,7 @@ SCRIPT_PROMPT = """You are a scriptwriter for faceless short-form videos in the 
 Write a punchy spoken script for a 30-45 second vertical Short about: {topic}
 
 Write the title and EVERY script sentence in {language}.
-
+{script_rules}
 The "script" field MUST be an array of 6 to 8 spoken sentences (90-120 words total), in order:
 1) a scroll-stopping hook,
 2-6) concrete, valuable points (tips, facts, steps) — conversational, specific, no fluff,
@@ -118,25 +121,47 @@ last) a short call to action.
 Each sentence 10-20 words, plain text to be read aloud. NO emojis, NO bullet symbols, NO numbering.
 {extra}
 Also provide:
-- title: catchy, max 8 words.
-- description: one line.
+- title: catchy, max 8 words, in {language} (same script rules as above).
+- description: one line, in {language}.
 - hashtags: 6-8 lowercase tags, no '#'.
-- broll_queries: 4 short (2-3 word) visual search terms, e.g. "city skyline timelapse", "typing laptop closeup".
+- broll_queries: 4 short visual search terms — ALWAYS IN ENGLISH (they are stock-footage search
+  terms) — for MODERN, visually striking, cinematic scenes (well-lit, dynamic, beautiful),
+  e.g. "city skyline timelapse", "neon server room", "slow motion coffee pour".
 
 Return JSON only with keys: title, script, description, hashtags, broll_queries.
 Topic: {topic}
 """
 
+# Per-language purity rules. Small models code-switch into English/other languages, which the
+# native-language TTS voice then mispronounces. These force a single, TTS-readable script.
+SCRIPT_RULES = {
+    "hi": (
+        "CRITICAL LANGUAGE RULES: Write the title and the ENTIRE script ONLY in pure Hindi in "
+        "Devanagari script. Do NOT use any Roman/Latin letters (a-z, A-Z) or English words anywhere. "
+        "Write technical terms in Devanagari (AI -> 'ए.आई.', startup -> 'स्टार्टअप', SaaS -> 'सास', "
+        "cloud -> 'क्लाउड', data -> 'डेटा'). Write EVERY number as Hindi words "
+        "(2026 -> 'दो हज़ार छब्बीस', 3 -> 'तीन'). Never use words from any other language."
+    ),
+    "ar": (
+        "CRITICAL LANGUAGE RULES: Write the title and the ENTIRE script ONLY in pure Arabic script. "
+        "Do NOT use any Roman/Latin letters or English words anywhere. Transliterate technical terms "
+        "into Arabic letters, and write every number as Arabic words. Never use other languages."
+    ),
+}
 
-def ollama_json(prompt: str, schema: dict, temperature: float = 0.6) -> dict:
+
+def _ollama_generate(prompt: str, schema: dict, temperature: float, model: str | None = None) -> dict | None:
+    """Call Ollama and parse its JSON response. Returns None on any failure (never exits) so
+    optional callers (e.g. b-roll keywords) can fall back gracefully."""
+    mdl = model or OLLAMA_MODEL
     body = json.dumps(
         {
-            "model": OLLAMA_MODEL,
+            "model": mdl,
             "prompt": prompt,
             "stream": False,
             "format": schema,
             "options": {"num_gpu": 0, "temperature": temperature},
-            **({"think": False} if OLLAMA_MODEL.startswith("qwen3") else {}),
+            **({"think": False} if mdl.startswith("qwen3") else {}),
         }
     ).encode()
     req = urllib.request.Request(
@@ -145,10 +170,10 @@ def ollama_json(prompt: str, schema: dict, temperature: float = 0.6) -> dict:
     try:
         with urllib.request.urlopen(req, timeout=1800) as resp:
             data = json.loads(resp.read())
-    except Exception as exc:  # noqa: BLE001
-        fail(f"Could not reach Ollama at {OLLAMA_HOST} ({exc}). Is `ollama serve` running?")
+    except Exception:  # noqa: BLE001
+        return None
     if data.get("error"):
-        fail(f"Ollama error: {data['error']}")
+        return None
     text = re.sub(r"<think>.*?</think>", "", data.get("response", ""), flags=re.DOTALL)
     try:
         return json.loads(text)
@@ -159,7 +184,14 @@ def ollama_json(prompt: str, schema: dict, temperature: float = 0.6) -> dict:
                 return json.loads(m.group(0))
             except json.JSONDecodeError:
                 pass
-    fail("The model did not return a usable script.")
+    return None
+
+
+def ollama_json(prompt: str, schema: dict, temperature: float = 0.6) -> dict:
+    out = _ollama_generate(prompt, schema, temperature)
+    if out is None:
+        fail(f"Could not get a usable response from Ollama at {OLLAMA_HOST}. Is `ollama serve` running?")
+    return out  # type: ignore[return-value]
 
 
 def pick_topic(niche: str) -> str:
@@ -179,11 +211,43 @@ def _narration_from(data: dict) -> str:
     return str(data.get("script") or data.get("narration") or "").strip()
 
 
+def _latin_impurity(text: str) -> int:
+    """Count Latin letters + ASCII digits — for non-Latin languages these are foreign tokens
+    (e.g. 'AI', 'Startup', '2026') the native TTS voice mispronounces."""
+    return sum(1 for ch in text if ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ch.isdigit())
+
+
+# Stubborn English tokens the small model leaks even after retries — mapped to TTS-readable
+# Devanagari so the Hindi voice and burned-in captions both stay correct.
+_HI_TOKENS = {
+    "ai": "ए.आई.", "api": "ए.पी.आई.", "saas": "सास", "ceo": "सी.ई.ओ.", "cto": "सी.टी.ओ.",
+    "seo": "एस.ई.ओ.", "roi": "आर.ओ.आई.", "kpi": "के.पी.आई.", "b2b": "बी.टू.बी.",
+    "url": "यू.आर.एल.", "app": "ऐप", "apps": "ऐप्स", "startup": "स्टार्टअप",
+    "cloud": "क्लाउड", "data": "डेटा", "tools": "टूल्स", "tool": "टूल",
+}
+_HI_DIGITS = {"0": "शून्य", "1": "एक", "2": "दो", "3": "तीन", "4": "चार",
+              "5": "पाँच", "6": "छह", "7": "सात", "8": "आठ", "9": "नौ"}
+
+
+def _sanitize_native(text: str, lang: str) -> str:
+    """Final deterministic pass: replace any residual Latin tokens/digits with Devanagari so the
+    text is fully readable by the Hindi TTS voice. Known tech terms are transliterated; unknown
+    Latin words are left as-is (rare after the regeneration retries)."""
+    if lang != "hi" or not text:
+        return text
+    text = re.sub(r"[A-Za-z]+", lambda m: _HI_TOKENS.get(m.group(0).lower(), m.group(0)), text)
+    text = re.sub(r"\d", lambda m: " " + _HI_DIGITS[m.group(0)] + " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def write_script(topic: str, lang: str = "en") -> dict:
     emit({"type": "progress", "stage": "script", "label": "Writing script", "pct": 8})
     language = LANG_NAMES.get(lang, "English")
+    rules = SCRIPT_RULES.get(lang, "")
     data = ollama_json(
-        SCRIPT_PROMPT.format(topic=topic, language=language, extra=""), SCRIPT_SCHEMA, temperature=0.6
+        SCRIPT_PROMPT.format(topic=topic, language=language, script_rules=rules, extra=""),
+        SCRIPT_SCHEMA,
+        temperature=0.6,
     )
     narration = _narration_from(data)
 
@@ -194,6 +258,7 @@ def write_script(topic: str, lang: str = "en") -> dict:
             SCRIPT_PROMPT.format(
                 topic=topic,
                 language=language,
+                script_rules=rules,
                 extra="IMPORTANT: write the FULL 6-8 sentences (90-120 words). Do not stop after one line.",
             ),
             SCRIPT_SCHEMA,
@@ -201,17 +266,151 @@ def write_script(topic: str, lang: str = "en") -> dict:
         )
         narration = _narration_from(data) or narration
 
+    # For non-Latin languages, small models leak English/foreign tokens ("AI", "2026", "Zukunft")
+    # that the native TTS voice mispronounces. Detect the leak and regenerate (stricter) up to twice.
+    if rules:
+        for attempt in range(2):
+            if _latin_impurity(narration) <= 4:
+                break
+            emit({"type": "progress", "stage": "script",
+                  "label": f"Rewriting in pure {language}", "pct": 12 + attempt})
+            data = ollama_json(
+                SCRIPT_PROMPT.format(
+                    topic=topic,
+                    language=language,
+                    script_rules=rules,
+                    extra=f"Your previous draft used English letters or digits. REWRITE entirely in "
+                          f"{language} native script ONLY — zero Latin letters, spell all numbers as words.",
+                ),
+                SCRIPT_SCHEMA,
+                temperature=0.5,
+            )
+            narration = _narration_from(data) or narration
+
     if not narration:
         fail("Script had no narration.")
     data["title"] = (data.get("title") or topic).strip()[:80]
-    data["narration"] = narration
     sc = data.get("script")
     if isinstance(sc, list) and sc:
         data["script_lines"] = [str(s).strip() for s in sc if str(s).strip()]
     else:
         data["script_lines"] = [p.strip() for p in re.split(r"(?<=[.!?।])\s+", narration) if p.strip()]
+
+    # Deterministic native-script cleanup so the TTS voice and captions read identical, clean text.
+    if lang in SCRIPT_RULES:
+        data["title"] = _sanitize_native(data["title"], lang)
+        data["script_lines"] = [_sanitize_native(s, lang) for s in data["script_lines"]]
+        if data.get("description"):
+            data["description"] = _sanitize_native(data["description"], lang)
+        narration = " ".join(data["script_lines"])
+
+    data["narration"] = narration
     if not (data.get("description") or "").strip():
         data["description"] = data["title"]
+    emit(
+        {
+            "type": "progress",
+            "stage": "script",
+            "label": f"Script ready ({len(narration.split())} words): {data['title']}",
+            "pct": 18,
+        }
+    )
+    return data
+
+
+_BROLL_SCHEMA = {
+    "type": "object",
+    "properties": {"broll_queries": {"type": "array", "items": {"type": "string"}}},
+    "required": ["broll_queries"],
+}
+
+
+def derive_broll(narration: str) -> list[str]:
+    """Best-effort English stock-footage keywords from a user-supplied script. Never fatal — if
+    Ollama is down or returns junk, fetch_broll falls back to its generic English defaults."""
+    prompt = (
+        "From the following video script, give 4 short ENGLISH stock-footage search terms for "
+        "MODERN, cinematic b-roll (well-lit, dynamic, beautiful). Return JSON "
+        '{"broll_queries": ["...", "..."]} only.\n\nScript:\n' + narration[:1200]
+    )
+    out = _ollama_generate(prompt, _BROLL_SCHEMA, 0.4)
+    if not out:
+        return []
+    return [q.strip() for q in (out.get("broll_queries") or []) if q and _is_english_query(q.strip())][:5]
+
+
+def _script_lang(text: str) -> str:
+    """Roughly detect the script's own language by alphabet, so we can translate when it does
+    not match the voice the user selected."""
+    deva = sum(1 for ch in text if "ऀ" <= ch <= "ॿ")
+    arab = sum(1 for ch in text if "؀" <= ch <= "ۿ")
+    latin = sum(1 for ch in text if "a" <= ch.lower() <= "z")
+    if deva and deva >= latin:
+        return "hi"
+    if arab and arab >= latin:
+        return "ar"
+    return "en"
+
+
+def translate_lines(lines: list[str], target_lang: str) -> list[str]:
+    """Translate each line into the target language (native script), preserving meaning and the
+    one-line-per-line structure. Falls back to the originals if the model is unavailable."""
+    language = LANG_NAMES.get(target_lang, "English")
+    schema = {
+        "type": "object",
+        "properties": {"lines": {"type": "array", "items": {"type": "string"}}},
+        "required": ["lines"],
+    }
+    numbered = "\n".join(f"{i + 1}. {ln}" for i, ln in enumerate(lines))
+    prompt = (
+        f"Translate each numbered line below into natural, fluent {language} for a spoken video. "
+        f"{SCRIPT_RULES.get(target_lang, '')} Return the SAME number of lines, same order, meaning "
+        f'preserved. Return JSON {{"lines": ["...", "..."]}} only.\n\n{numbered}'
+    )
+    out = _ollama_generate(prompt, schema, 0.3, model=TRANSLATE_MODEL)
+    got = [str(s).strip() for s in (out or {}).get("lines", []) if str(s).strip()] if out else []
+    return got if len(got) == len(lines) else (got or lines)
+
+
+def build_script(text: str, title: str, broll: list[str], lang: str) -> dict:
+    """Turn a user-supplied script into a video. The script is used verbatim when it is already in
+    the selected language; otherwise it is translated into that language first (so a Hindi voice
+    never has to read English text). B-roll keywords are derived if the caller gave none."""
+    emit({"type": "progress", "stage": "script", "label": "Preparing your script", "pct": 8})
+    lines: list[str] = []
+    for block in re.split(r"[\r\n]+", text):
+        block = block.strip()
+        if not block:
+            continue
+        lines.extend(p.strip() for p in re.split(r"(?<=[.!?।])\s+", block) if p.strip())
+    if not lines:
+        fail("The provided script is empty.")
+
+    title = title.strip()
+    # If the script is not in the chosen language, translate it (and the title) before voicing.
+    if _script_lang(" ".join(lines)) != lang:
+        emit({"type": "progress", "stage": "script",
+              "label": f"Translating to {LANG_NAMES.get(lang, lang)}", "pct": 12})
+        lines = translate_lines(lines, lang)
+        if title and _script_lang(title) != lang:
+            title = (translate_lines([title], lang) or [title])[0]
+
+    data: dict = {"script_lines": lines}
+    data["title"] = (title or lines[0]).strip()[:80]
+    if lang in SCRIPT_RULES:  # same Devanagari/native cleanup as the generated path
+        data["title"] = _sanitize_native(data["title"], lang)
+        data["script_lines"] = [_sanitize_native(s, lang) for s in data["script_lines"]]
+    narration = " ".join(data["script_lines"])
+    data["narration"] = narration
+    data["description"] = data["title"]
+    data["hashtags"] = []  # finalize_hashtags() adds sensible defaults
+
+    queries = [q for q in broll if q and _is_english_query(q)]
+    if not queries:
+        emit({"type": "progress", "stage": "script", "label": "Finding b-roll keywords", "pct": 14})
+        queries = derive_broll(narration)
+    data["broll_queries"] = queries  # may be empty -> fetch_broll uses English defaults
+
     emit(
         {
             "type": "progress",
@@ -350,6 +549,23 @@ def gen_gradient(dur: float, out: Path) -> None:
 _UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko)"
 _REFRAME = "crop=ih*9/16:ih,scale=1080:1920,setsar=1"
 
+# Bias each query toward modern, beautiful footage; vary the look per clip so the
+# background never repeats. Each query is tried enriched first, then bare as a fallback.
+_AESTHETIC = ["cinematic", "aesthetic slow motion", "4k bokeh", "modern minimal", "cinematic aerial"]
+
+
+def _q_variants(q: str, idx: int) -> list[str]:
+    """Enriched (prettier) query first, then the plain query so we never come back empty."""
+    return [f"{q} {_AESTHETIC[idx % len(_AESTHETIC)]}", q]
+
+
+def _is_english_query(q: str) -> bool:
+    """Pexels only searches well in English. For non-English videos the model sometimes writes
+    b-roll queries in the native script (e.g. Hindi), which returns zero results — drop those."""
+    has_latin = any("a" <= c.lower() <= "z" for c in q)
+    has_nonlatin = any(c.isalpha() and not ("a" <= c.lower() <= "z") for c in q)
+    return has_latin and not has_nonlatin
+
 
 def _pexels_get(path_qs: str) -> dict:
     req = urllib.request.Request(
@@ -367,10 +583,17 @@ def _download(url: str, dest: Path) -> None:
 
 
 def _broll_video(q: str, per: float, dest: Path) -> bool:
-    data = _pexels_get("videos/search?per_page=3&orientation=portrait&size=medium&query=" + urllib.parse.quote(q))
-    for vid in data.get("videos") or []:
+    # Larger HD pool, portrait-first: more choice + crisper footage = a more modern look.
+    data = _pexels_get("videos/search?per_page=8&orientation=portrait&size=large&query=" + urllib.parse.quote(q))
+    # Prefer genuinely vertical clips (tall source crops cleaner to 9:16 than a landscape pan).
+    vids = sorted(
+        data.get("videos") or [],
+        key=lambda v: (v.get("height", 0) < v.get("width", 1)),  # portrait clips first
+    )
+    for vid in vids:
         mp4s = [vf for vf in vid.get("video_files", []) if vf.get("file_type") == "video/mp4" and vf.get("height")]
         mp4s.sort(key=lambda vf: vf["height"])
+        # Smallest file that is still full-HD-tall — sharp at 1080x1920 without a huge download.
         pick = next((vf for vf in mp4s if vf["height"] >= 1280), mp4s[-1] if mp4s else None)
         if not pick:
             continue
@@ -389,10 +612,11 @@ def _broll_video(q: str, per: float, dest: Path) -> bool:
 
 
 def _broll_photo(q: str, per: float, dest: Path) -> bool:
-    data = _pexels_get("v1/search?per_page=3&orientation=portrait&query=" + urllib.parse.quote(q))
+    data = _pexels_get("v1/search?per_page=8&orientation=portrait&query=" + urllib.parse.quote(q))
     for photo in data.get("photos") or []:
         src = photo.get("src", {})
-        link = src.get("portrait") or src.get("large2x") or src.get("original")
+        # High-res source first so the slow zoom stays crisp (portrait is only 800x1200).
+        link = src.get("large2x") or src.get("original") or src.get("portrait")
         if not link:
             continue
         raw = dest.with_suffix(".src.jpg")
@@ -418,20 +642,27 @@ def _broll_photo(q: str, per: float, dest: Path) -> bool:
 def fetch_broll(queries: list[str], dur: float, outdir: Path) -> Path | None:
     if not PEXELS_API_KEY:
         return None
-    queries = [q for q in queries if q][:5] or ["business technology office"]
+    queries = [q.strip() for q in queries if q and _is_english_query(q.strip())][:5] or [
+        "business technology office", "city skyline night", "data center servers",
+    ]
     per = max(3.0, dur / len(queries))
     prepared: list[Path] = []
     for i, q in enumerate(queries):
         dest = outdir / f"bclip_{i}.mp4"
-        want_video = i % 2 == 0  # alternate videos and photos for variety
-        try:
-            ok = _broll_video(q, per, dest) if want_video else _broll_photo(q, per, dest)
-            if not ok:  # fall back to the other media type
-                ok = _broll_photo(q, per, dest) if want_video else _broll_video(q, per, dest)
+        want_video = i % 3 != 2  # ~2 of every 3 clips are motion video (more modern than stills)
+        ok = False
+        for variant in _q_variants(q, i):  # pretty query first, plain query as fallback
+            try:
+                if want_video:
+                    ok = _broll_video(variant, per, dest) or _broll_photo(variant, per, dest)
+                else:
+                    ok = _broll_photo(variant, per, dest) or _broll_video(variant, per, dest)
+            except Exception as exc:  # noqa: BLE001
+                emit({"type": "log", "message": f"B-roll '{variant}' skipped: {exc}"})
             if ok and dest.exists():
-                prepared.append(dest)
-        except Exception as exc:  # noqa: BLE001
-            emit({"type": "log", "message": f"B-roll '{q}' skipped: {exc}"})
+                break
+        if ok and dest.exists():
+            prepared.append(dest)
     if not prepared:
         return None
 
@@ -483,8 +714,9 @@ def compose(bg: Path, wav: Path, title: str, lines, dur: float, outdir: Path, la
     for ov in overlays:
         cmd += ["-loop", "1", "-i", ov.name]
 
-    # Slightly darken + saturate the footage so white captions/headline stay readable and "pop".
-    fc = "[0:v]scale=1080:1920,setsar=1,eq=brightness=-0.06:contrast=1.05:saturation=1.12[v0];"
+    # Cinematic grade: richer color + a soft vignette for depth, and darkened enough that
+    # white captions stay readable and "pop" over the footage.
+    fc = "[0:v]scale=1080:1920,setsar=1,eq=brightness=-0.05:contrast=1.07:saturation=1.20,vignette=PI/5[v0];"
     prev = "v0"
     for idx, ov in enumerate(overlays, start=2):  # inputs: 0=bg, 1=audio, 2..=png overlays
         nxt = f"v{idx}"
@@ -513,6 +745,10 @@ def main() -> None:
     ap.add_argument("--topic", default="", help="exact topic; if omitted, one is auto-picked for --niche")
     ap.add_argument("--niche", default="Business/SaaS/AI")
     ap.add_argument("--lang", default="en", choices=["en", "hi", "ar"], help="voiceover/script/caption language")
+    ap.add_argument("--script", default="", help="use this exact script verbatim (skips LLM scripting)")
+    ap.add_argument("--script-file", default="", help="read the verbatim script from this file")
+    ap.add_argument("--title", default="", help="optional title when using --script (else first line)")
+    ap.add_argument("--broll", default="", help="optional comma-separated English b-roll keywords")
     ap.add_argument("--out", default="output")
     ap.add_argument("--source", default="cli", choices=["cli", "web"])
     args = ap.parse_args()
@@ -522,18 +758,40 @@ def main() -> None:
     outdir.mkdir(parents=True, exist_ok=True)
     emit({"type": "job", "id": job})
 
-    topic = args.topic.strip() or "(auto)"
+    # A verbatim script (inline or from a file) switches off LLM scripting.
+    script_text = args.script.strip()
+    if not script_text and args.script_file:
+        script_text = Path(args.script_file).read_text(encoding="utf-8").strip()
+
+    topic = args.topic.strip() or (args.title.strip() if script_text else "") or "(auto)"
     global _RECORDER
     _RECORDER = pipeline_db.Recorder(
         job_key=job, url=f"topic:{topic}", max_clips=1, source=args.source, model=OLLAMA_MODEL
     )
 
     try:
-        if not args.topic.strip():
-            topic = pick_topic(args.niche)
+        if script_text:
+            broll = [q.strip() for q in args.broll.split(",") if q.strip()]
+            script = build_script(script_text, args.title, broll, args.lang)
+            topic = script["title"]
+        else:
+            if not args.topic.strip():
+                topic = pick_topic(args.niche)
+            script = write_script(topic, args.lang)
         _RECORDER.set_video(topic, None)
 
-        script = write_script(topic, args.lang)
+        # Persist the exact spoken/caption text so the script (e.g. Hindi grammar) is reviewable.
+        emit(
+            {
+                "type": "transcript",
+                "index": 1,
+                "lang": args.lang,
+                "title": script.get("title"),
+                "narration": script.get("narration"),
+                "lines": script.get("script_lines"),
+            }
+        )
+
         wav = outdir / "voice.wav"
         synth_voice(script["narration"], wav, args.lang)
         dur = audio_duration(wav)
