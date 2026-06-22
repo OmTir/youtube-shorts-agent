@@ -486,9 +486,10 @@ def render_overlays(source: Path, start: float, dur: float, overlays: list, out:
     prev = "v0"
     for idx, ov in enumerate(overlays, start=1):
         nxt = f"v{idx}"
+        # Exclusive end (lt) so neighbouring captions never overlap at the shared boundary frame.
         fc += (
             f"[{prev}][{idx}:v]overlay=0:{ov.y}:"
-            f"enable='between(t,{ov.start:.2f},{ov.end:.2f})'[{nxt}];"
+            f"enable='gte(t,{ov.start:.2f})*lt(t,{ov.end:.2f})'[{nxt}];"
         )
         prev = nxt
     fc = fc.rstrip(";")

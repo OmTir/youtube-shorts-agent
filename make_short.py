@@ -197,6 +197,20 @@ def ollama_json(prompt: str, schema: dict, temperature: float = 0.6, model: str 
     return out  # type: ignore[return-value]
 
 
+def _ollama_free() -> None:
+    """Ask Ollama to unload its models from memory (keep_alive=0). Called once scripting is done so
+    the voiceover (Kokoro) and ffmpeg stages have RAM — important on low-memory (8GB) machines."""
+    for mdl in {OLLAMA_MODEL, TRANSLATE_MODEL}:
+        try:
+            body = json.dumps({"model": mdl, "keep_alive": 0}).encode()
+            req = urllib.request.Request(
+                f"{OLLAMA_HOST}/api/generate", data=body, headers={"Content-Type": "application/json"}
+            )
+            urllib.request.urlopen(req, timeout=10).read()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def pick_topic(niche: str) -> str:
     emit({"type": "progress", "stage": "script", "label": f"Choosing a {niche} topic", "pct": 4})
     out = ollama_json(
@@ -327,25 +341,35 @@ def write_script(topic: str, lang: str = "en") -> dict:
     return data
 
 
-_BROLL_SCHEMA = {
+_LISTING_SCHEMA = {
     "type": "object",
-    "properties": {"broll_queries": {"type": "array", "items": {"type": "string"}}},
-    "required": ["broll_queries"],
+    "properties": {
+        "title": {"type": "string"},
+        "description": {"type": "string"},
+        "hashtags": {"type": "array", "items": {"type": "string"}},
+        "broll_queries": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["title", "description", "hashtags", "broll_queries"],
 }
 
 
-def derive_broll(narration: str) -> list[str]:
-    """Best-effort English stock-footage keywords from a user-supplied script. Never fatal — if
-    Ollama is down or returns junk, fetch_broll falls back to its generic English defaults."""
+def derive_listing(narration: str, lang: str) -> dict:
+    """One best-effort call for the whole listing: a catchy title + one-line description + hashtags
+    (all in the target language) plus 4 English b-roll keywords. Folding these into a single call
+    keeps the per-video LLM work small (important on low-RAM machines). Returns {} on failure.
+    Non-English uses the (better-multilingual) translation model, so a Hindi run stays on ONE model."""
+    language = LANG_NAMES.get(lang, "English")
+    model = TRANSLATE_MODEL if lang in SCRIPT_RULES else OLLAMA_MODEL
     prompt = (
-        "From the following video script, give 4 short ENGLISH stock-footage search terms for "
-        "MODERN, cinematic b-roll (well-lit, dynamic, beautiful). Return JSON "
-        '{"broll_queries": ["...", "..."]} only.\n\nScript:\n' + narration[:1200]
+        f"For this short video script return JSON with: a CATCHY YouTube Short title (max 8 words, "
+        f"in {language}); a single-line description (in {language}); 6-8 lowercase hashtags (no '#'); "
+        f"and 4 short ENGLISH b-roll search terms for modern, cinematic stock footage. "
+        f"{SCRIPT_RULES.get(lang, '')} "
+        'Return JSON {"title":"...","description":"...","hashtags":[...],"broll_queries":[...]} only.'
+        "\n\nScript:\n" + narration[:1200]
     )
-    out = _ollama_generate(prompt, _BROLL_SCHEMA, 0.4)
-    if not out:
-        return []
-    return [q.strip() for q in (out.get("broll_queries") or []) if q and _is_english_query(q.strip())][:5]
+    out = _ollama_generate(prompt, _LISTING_SCHEMA, 0.5, model=model)
+    return out or {}
 
 
 def _script_lang(text: str) -> str:
@@ -405,19 +429,26 @@ def build_script(text: str, title: str, broll: list[str], lang: str) -> dict:
             title = (translate_lines([title], lang) or [title])[0]
 
     data: dict = {"script_lines": lines}
-    data["title"] = (title or lines[0]).strip()[:80]
     if lang in SCRIPT_RULES:  # same Devanagari/native cleanup as the generated path
-        data["title"] = _sanitize_native(data["title"], lang)
         data["script_lines"] = [_sanitize_native(s, lang) for s in data["script_lines"]]
     narration = " ".join(data["script_lines"])
     data["narration"] = narration
-    data["description"] = data["title"]
-    data["hashtags"] = []  # finalize_hashtags() adds sensible defaults
+
+    # ONE call for the whole listing: catchy title + description + hashtags + b-roll keywords
+    # (best-effort; the user's own title always wins if they provided one).
+    emit({"type": "progress", "stage": "script", "label": "Writing title, tags & b-roll", "pct": 14})
+    meta = derive_listing(narration, lang)
+    data["title"] = (title or str(meta.get("title") or "").strip() or lines[0]).strip()[:80]
+    data["description"] = str(meta.get("description") or "").strip() or data["title"]
+    data["hashtags"] = [str(t) for t in (meta.get("hashtags") or [])]
+    if lang in SCRIPT_RULES:
+        data["title"] = _sanitize_native(data["title"], lang)
+        data["description"] = _sanitize_native(data["description"], lang)
 
     queries = [q for q in broll if q and _is_english_query(q)]
     if not queries:
-        emit({"type": "progress", "stage": "script", "label": "Finding b-roll keywords", "pct": 14})
-        queries = derive_broll(narration)
+        queries = [str(q).strip() for q in (meta.get("broll_queries") or [])
+                   if _is_english_query(str(q).strip())]
     data["broll_queries"] = queries  # may be empty -> fetch_broll uses English defaults
 
     emit(
@@ -715,8 +746,8 @@ def make_background(dur: float, queries: list[str], outdir: Path) -> Path:
 # --------------------------------------------------------------------------- #
 def compose(bg: Path, wav: Path, title: str, lines, dur: float, outdir: Path, lang: str = "en") -> Path:
     emit({"type": "progress", "stage": "render", "label": "Composing the short", "pct": 78})
-    # Captions burned at the TOP of the screen (single placement, synced to the voiceover).
-    overlays = list(cap.build_caption_overlays(lines, outdir, "short", lang, pos="top"))
+    # Captions burned at the BOTTOM of the screen (single placement, synced to the voiceover).
+    overlays = list(cap.build_caption_overlays(lines, outdir, "short", lang, pos="bottom"))
 
     out = outdir / "short.mp4"
     cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", bg.name, "-i", wav.name]
@@ -729,9 +760,10 @@ def compose(bg: Path, wav: Path, title: str, lines, dur: float, outdir: Path, la
     prev = "v0"
     for idx, ov in enumerate(overlays, start=2):  # inputs: 0=bg, 1=audio, 2..=png overlays
         nxt = f"v{idx}"
+        # Exclusive end (lt) so neighbouring captions never overlap at the shared boundary frame.
         fc += (
             f"[{prev}][{idx}:v]overlay=0:{ov.y}:"
-            f"enable='between(t,{ov.start:.2f},{ov.end:.2f})'[{nxt}];"
+            f"enable='gte(t,{ov.start:.2f})*lt(t,{ov.end:.2f})'[{nxt}];"
         )
         prev = nxt
     fc = fc.rstrip(";")
@@ -801,6 +833,8 @@ def main() -> None:
             }
         )
 
+        _ollama_free()  # free LLM RAM before the memory-heavy voiceover + ffmpeg stages
+
         wav = outdir / "voice.wav"
         synth_voice(script["narration"], wav, args.lang)
         dur = audio_duration(wav)
@@ -824,6 +858,7 @@ def main() -> None:
                 "type": "clip",
                 "index": 1,
                 "title": script["title"],
+                "description": desc,
                 "file": short.name,
                 "url": f"/api/clips/{outdir.name}/{short.name}",
                 "duration": round(dur, 1),

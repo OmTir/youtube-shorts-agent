@@ -21,6 +21,7 @@ type StageStatus = "pending" | "active" | "done";
 interface Clip {
   index: number;
   title: string;
+  description: string;
   file: string;
   url: string;
   duration: number;
@@ -35,6 +36,7 @@ type SSEMessage =
       type: "clip";
       index: number;
       title: string;
+      description?: string;
       file: string;
       url: string;
       duration: number;
@@ -222,7 +224,10 @@ export default function Home() {
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
 
   const copyCaption = useCallback((clip: Clip) => {
-    const text = [clip.title, clip.hashtags.join(" ")].filter(Boolean).join("\n\n");
+    const desc = clip.description && clip.description !== clip.title ? clip.description : "";
+    const text = [clip.title, desc, clip.hashtags.join(" ")]
+      .filter(Boolean)
+      .join("\n\n");
     void navigator.clipboard?.writeText(text);
     setCopiedIndex(clip.index);
     window.setTimeout(() => setCopiedIndex(null), 1500);
@@ -329,6 +334,7 @@ export default function Home() {
                 {
                   index: msg.index,
                   title: msg.title,
+                  description: msg.description ?? "",
                   file: msg.file,
                   url: msg.url,
                   duration: msg.duration,
@@ -722,6 +728,9 @@ export default function Home() {
                   <h3 className="clip-title" title={clip.title}>
                     {clip.title}
                   </h3>
+                  {clip.description && clip.description !== clip.title && (
+                    <p className="clip-desc">{clip.description}</p>
+                  )}
                   {clip.hashtags.length > 0 && (
                     <div className="hashtags">
                       {clip.hashtags.map((tag) => (

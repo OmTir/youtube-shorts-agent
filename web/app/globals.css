@@ -660,6 +660,17 @@ body {
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
+.clip-desc {
+  margin-top: 6px;
+  font-size: 0.82rem;
+  line-height: 1.4;
+  color: var(--muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
 .download-btn {
   display: inline-flex;
   align-items: center;
