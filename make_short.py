@@ -622,6 +622,18 @@ def _download(url: str, dest: Path) -> None:
         shutil.copyfileobj(resp, f)
 
 
+def _valid_clip(path: Path) -> bool:
+    """True only if `path` is a real, playable video (a partial/corrupt download is not)."""
+    if not path.exists() or path.stat().st_size < 10_000:
+        return False
+    r = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True,
+    )
+    return r.returncode == 0 and "video" in r.stdout
+
+
 def _broll_video(q: str, per: float, dest: Path) -> bool:
     # Larger HD pool, portrait-first: more choice + crisper footage = a more modern look.
     data = _pexels_get("videos/search?per_page=8&orientation=portrait&size=large&query=" + urllib.parse.quote(q))
@@ -638,16 +650,21 @@ def _broll_video(q: str, per: float, dest: Path) -> bool:
         if not pick:
             continue
         raw = dest.with_suffix(".src.mp4")
-        _download(pick["link"], raw)
-        subprocess.run(
+        try:
+            _download(pick["link"], raw)
+        except Exception:  # noqa: BLE001
+            raw.unlink(missing_ok=True)
+            continue
+        proc = subprocess.run(
             ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(raw), "-t", f"{per:.2f}",
              "-vf", _REFRAME, "-an", "-r", "30", "-c:v", "libx264", "-preset", "veryfast",
              "-pix_fmt", "yuv420p", str(dest)],
             capture_output=True, text=True,
         )
         raw.unlink(missing_ok=True)
-        if dest.exists():
+        if proc.returncode == 0 and _valid_clip(dest):
             return True
+        dest.unlink(missing_ok=True)  # drop a corrupt/partial encode
     return False
 
 
@@ -660,22 +677,27 @@ def _broll_photo(q: str, per: float, dest: Path) -> bool:
         if not link:
             continue
         raw = dest.with_suffix(".src.jpg")
-        _download(link, raw)
+        try:
+            _download(link, raw)
+        except Exception:  # noqa: BLE001
+            raw.unlink(missing_ok=True)
+            continue
         frames = max(1, int(per * 30))
         # Ken Burns slow zoom on a still photo.
         vf = (
             "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
             f"zoompan=z='min(zoom+0.0010,1.18)':d={frames}:s=1080x1920:fps=30,setsar=1"
         )
-        subprocess.run(
+        proc = subprocess.run(
             ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-loop", "1", "-i", str(raw),
              "-t", f"{per:.2f}", "-vf", vf, "-r", "30", "-c:v", "libx264", "-preset", "veryfast",
              "-pix_fmt", "yuv420p", str(dest)],
             capture_output=True, text=True,
         )
         raw.unlink(missing_ok=True)
-        if dest.exists():
+        if proc.returncode == 0 and _valid_clip(dest):
             return True
+        dest.unlink(missing_ok=True)  # drop a corrupt/partial encode
     return False
 
 
@@ -699,11 +721,14 @@ def fetch_broll(queries: list[str], dur: float, outdir: Path) -> Path | None:
                     ok = _broll_photo(variant, per, dest) or _broll_video(variant, per, dest)
             except Exception as exc:  # noqa: BLE001
                 emit({"type": "log", "message": f"B-roll '{variant}' skipped: {exc}"})
-            if ok and dest.exists():
+            if ok and _valid_clip(dest):
                 break
-        if ok and dest.exists():
+        if ok and _valid_clip(dest):
             prepared.append(dest)
+        else:
+            dest.unlink(missing_ok=True)
     if not prepared:
+        emit({"type": "log", "message": "No usable B-roll fetched — using gradient background."})
         return None
 
     # Loop the prepared clips until they cover the full narration; concat (re-encoded for safety).
@@ -723,7 +748,7 @@ def fetch_broll(queries: list[str], dur: float, outdir: Path) -> Path | None:
          "-preset", "veryfast", "-pix_fmt", "yuv420p", bg.name],
         cwd=str(outdir), capture_output=True, text=True,
     )
-    return bg if bg.exists() else None
+    return bg if _valid_clip(bg) else None
 
 
 def make_background(dur: float, queries: list[str], outdir: Path) -> Path:
