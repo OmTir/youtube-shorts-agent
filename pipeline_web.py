@@ -60,12 +60,16 @@ OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.2:3b")
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "tiny")
 
 
-def ollama_generate(prompt: str, fmt: dict | str | None = None, temperature: float = 0.4) -> str:
+def ollama_generate(
+    prompt: str, fmt: dict | str | None = None, temperature: float = 0.4
+) -> str:
     """Call the local Ollama HTTP API. num_gpu=0 forces CPU — the Metal backend in this
     Ventura-compatible Ollama build (0.30.10) crashes (GGML_ASSERT(buf_dst), llama.cpp #17869).
     Pass `fmt` (a JSON schema) to force structured JSON output."""
     options: dict = {"temperature": temperature}
-    if os.environ.get("OLLAMA_CPU") == "1":  # GPU works on macOS 26+; set this only to force CPU
+    if (
+        os.environ.get("OLLAMA_CPU") == "1"
+    ):  # GPU works on macOS 26+; set this only to force CPU
         options["num_gpu"] = 0
     body: dict = {
         "model": OLLAMA_MODEL,
@@ -87,11 +91,15 @@ def ollama_generate(prompt: str, fmt: dict | str | None = None, temperature: flo
         with urllib.request.urlopen(req, timeout=1800) as resp:
             data = json.loads(resp.read())
     except Exception as exc:  # noqa: BLE001
-        fail(f"Could not reach Ollama at {OLLAMA_HOST} ({exc}). Is `ollama serve` running?")
+        fail(
+            f"Could not reach Ollama at {OLLAMA_HOST} ({exc}). Is `ollama serve` running?"
+        )
     if data.get("error"):
         fail(f"Ollama error: {data['error']}")
     text = data.get("response", "")
-    return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)  # strip any reasoning
+    return re.sub(
+        r"<think>.*?</think>", "", text, flags=re.DOTALL
+    )  # strip any reasoning
 
 
 @dataclass
@@ -106,7 +114,9 @@ class Highlight:
     start: float
     end: float
     title: str
-    hashtags: list[str]  # content tags from the model (trending tags merged in at emit time)
+    hashtags: list[
+        str
+    ]  # content tags from the model (trending tags merged in at emit time)
 
 
 def srt_time(t: float) -> str:
@@ -197,10 +207,14 @@ def download(url: str, outdir: Path) -> tuple[Path, str]:
 def transcribe(video: Path) -> list[Seg]:
     from faster_whisper import WhisperModel
 
-    emit({"type": "progress", "stage": "transcribe", "label": "Loading model", "pct": 24})
+    emit(
+        {"type": "progress", "stage": "transcribe", "label": "Loading model", "pct": 24}
+    )
     model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
     # task="translate" => output is always English subtitles, whatever the source language.
-    segments, info = model.transcribe(str(video), word_timestamps=True, task="translate")
+    segments, info = model.transcribe(
+        str(video), word_timestamps=True, task="translate"
+    )
     duration = getattr(info, "duration", 0) or 0
 
     segs: list[Seg] = []
@@ -215,7 +229,14 @@ def transcribe(video: Path) -> list[Seg]:
                 "pct": round(min(54, pct), 1),
             }
         )
-    emit({"type": "progress", "stage": "transcribe", "label": "Transcription complete", "pct": 55})
+    emit(
+        {
+            "type": "progress",
+            "stage": "transcribe",
+            "label": "Transcription complete",
+            "pct": 55,
+        }
+    )
     return segs
 
 
@@ -261,7 +282,14 @@ CLIPS_SCHEMA = {
 
 # Broadly-trending evergreen Shorts hashtags merged into every clip (no live trends API locally).
 TRENDING_HASHTAGS = [
-    "shorts", "youtubeshorts", "viral", "trending", "fyp", "foryou", "reels", "viralshorts",
+    "shorts",
+    "youtubeshorts",
+    "viral",
+    "trending",
+    "fyp",
+    "foryou",
+    "reels",
+    "viralshorts",
 ]
 
 
@@ -286,8 +314,12 @@ def finalize_hashtags(content_tags: list[str], limit: int = 12) -> list[str]:
     return normalize_hashtags([*content_tags, *TRENDING_HASHTAGS])[:limit]
 
 
-_START_RE = re.compile(r"start\b[\s:=]*([0-9]+(?::[0-9]{1,2}){0,2}(?:\.[0-9]+)?)", re.IGNORECASE)
-_END_RE = re.compile(r"end\b[\s:=]*([0-9]+(?::[0-9]{1,2}){0,2}(?:\.[0-9]+)?)", re.IGNORECASE)
+_START_RE = re.compile(
+    r"start\b[\s:=]*([0-9]+(?::[0-9]{1,2}){0,2}(?:\.[0-9]+)?)", re.IGNORECASE
+)
+_END_RE = re.compile(
+    r"end\b[\s:=]*([0-9]+(?::[0-9]{1,2}){0,2}(?:\.[0-9]+)?)", re.IGNORECASE
+)
 _TITLE_RE = re.compile(r"title\b[\s:=]*(.+)", re.IGNORECASE)
 
 
@@ -303,7 +335,9 @@ def parse_clips(text: str) -> list[Highlight]:
         if start is None or end is None or end <= start:
             continue
         tm = _TITLE_RE.search(block)
-        title = (tm.group(1).strip().strip("*\"'`").splitlines()[0][:80] if tm else "Clip") or "Clip"
+        title = (
+            tm.group(1).strip().strip("*\"'`").splitlines()[0][:80] if tm else "Clip"
+        ) or "Clip"
         clips.append(Highlight(start, end, title, []))
     return clips
 
@@ -335,50 +369,108 @@ def parse_json_clips(text: str) -> list[Highlight]:
     return clips
 
 
-def heuristic_clips(
-    segs: list[Seg], max_clips: int, target: float = 35.0, min_len: float = 12.0
+# Real short-form clip bounds. The local LLM is unreliable about length, so we enforce these
+# ourselves: drop/cap model picks against them and top up to the requested count if it under-delivers.
+MIN_LEN = 15.0
+MAX_LEN = 60.0
+TARGET_LEN = 35.0
+
+
+def _overlaps(a: Highlight, others: list[Highlight]) -> bool:
+    return any(a.start < o.end and o.start < a.end for o in others)
+
+
+def _title_from_segs(segs: list[Seg], start: float, end: float) -> str:
+    """First few spoken words inside [start, end] → a short title."""
+    text = " ".join(s.text for s in segs if s.start < end and s.end > start and s.text)
+    return " ".join(text.split()[:7])[:80] or "Highlight"
+
+
+def spread_windows(
+    segs: list[Seg], max_clips: int, win: float = TARGET_LEN
 ) -> list[Highlight]:
-    """Fallback when the LLM output is unusable: chunk the transcript into ~target-second clips."""
+    """Evenly-spaced ~win-second windows across the whole transcript, titled from the speech in each.
+
+    Used both as the last-resort fallback and to top up when the model returns too few real clips,
+    so a long video reliably yields `max_clips` spread-out highlights rather than one tiny clip."""
+    if not segs:
+        return []
+    vid_end = segs[-1].end
+    win = min(win, vid_end)
+    if vid_end <= 3 or win <= 0:
+        return []
+    count = max(1, min(max_clips, int(vid_end // max(MIN_LEN, 1))))
+    span = max(0.0, vid_end - win)
     clips: list[Highlight] = []
-    cur_start: float | None = None
-    cur_text = ""
-    for s in segs:
-        if cur_start is None:
-            cur_start = s.start
-        cur_text = f"{cur_text} {s.text}".strip()
-        if s.end - cur_start >= target:
-            title = " ".join(cur_text.split()[:7])[:80] or "Highlight"
-            clips.append(Highlight(cur_start, s.end, title, []))
-            cur_start, cur_text = None, ""
-            if len(clips) >= max_clips:
-                break
-    if cur_start is not None and len(clips) < max_clips and segs and segs[-1].end - cur_start >= min_len:
-        title = " ".join(cur_text.split()[:7])[:80] or "Highlight"
-        clips.append(Highlight(cur_start, segs[-1].end, title, []))
-    return clips[:max_clips]
+    for i in range(count):
+        start = (span * i / (count - 1)) if count > 1 else 0.0
+        end = min(start + win, vid_end)
+        if end - start >= MIN_LEN:
+            clips.append(
+                Highlight(
+                    round(start, 2),
+                    round(end, 2),
+                    _title_from_segs(segs, start, end),
+                    [],
+                )
+            )
+    return clips
+
+
+def heuristic_clips(segs: list[Seg], max_clips: int) -> list[Highlight]:
+    """Fallback when the LLM output is unusable: evenly-spread transcript windows."""
+    return spread_windows(segs, max_clips)
 
 
 def select_highlights(segs: list[Seg], max_clips: int) -> list[Highlight]:
-    emit({"type": "progress", "stage": "highlights", "label": f"Analyzing transcript ({OLLAMA_MODEL})", "pct": 58})
+    emit(
+        {
+            "type": "progress",
+            "stage": "highlights",
+            "label": f"Analyzing transcript ({OLLAMA_MODEL})",
+            "pct": 58,
+        }
+    )
     transcript = "\n".join(f"{s.start:.1f}-{s.end:.1f}: {s.text}" for s in segs)
     prompt = PROMPT_TEMPLATE.format(max_clips=max_clips, transcript=transcript)
 
     # Schema-enforced JSON output is the reliable path; fall back to tolerant text parsing.
     response = ollama_generate(prompt, fmt=CLIPS_SCHEMA, temperature=0.2)
-    clips = parse_json_clips(response) or parse_clips(response)
+    raw = parse_json_clips(response) or parse_clips(response)
+
+    # The local LLM is unreliable about clip length (it tends to echo single transcript lines as
+    # sub-second "clips"). Validate every pick against real bounds BEFORE truncating: clamp to the
+    # video, cap over-long clips, drop anything shorter than MIN_LEN or overlapping a kept clip.
+    vid_end = segs[-1].end if segs else 0.0
+    clips: list[Highlight] = []
+    for h in raw:
+        h.start = max(0.0, h.start)
+        h.end = min(h.end, vid_end)
+        if h.end - h.start > MAX_LEN:
+            h.end = h.start + MAX_LEN
+        if h.end - h.start >= MIN_LEN and not _overlaps(h, clips):
+            clips.append(h)
+        if len(clips) >= max_clips:
+            break
+
+    # If the model under-delivered, top up with evenly-spread windows so the user gets the count
+    # they asked for (this is the common path on weak local models — see diag in commit message).
+    if len(clips) < max_clips:
+        for w in spread_windows(segs, max_clips):
+            if len(clips) >= max_clips:
+                break
+            if not _overlaps(w, clips):
+                clips.append(w)
+        if len(clips) < max_clips:
+            emit(
+                {
+                    "type": "log",
+                    "message": f"Model picked {len(clips)} usable clip(s); filled the rest automatically.",
+                }
+            )
+
+    clips.sort(key=lambda h: h.start)
     clips = clips[:max_clips]
-
-    # Clamp to the transcript's bounds and drop degenerate clips.
-    vid_end = segs[-1].end if segs else None
-    if vid_end is not None:
-        clips = [h for h in clips if h.start < vid_end]
-        for h in clips:
-            h.start, h.end = max(0.0, h.start), min(h.end, vid_end)
-    clips = [h for h in clips if h.end - h.start >= 3.0]
-
-    if not clips:
-        emit({"type": "log", "message": "Model output unusable — falling back to automatic segmentation."})
-        clips = heuristic_clips(segs, max_clips)
     if not clips:
         fail("Could not determine any clips from the transcript.")
     emit(
@@ -416,12 +508,31 @@ def captions_supported() -> bool:
 
 def run_ffmpeg(source: Path, start: float, dur: float, vf: str, out: Path, cwd: Path):
     cmd = [
-        "ffmpeg", "-nostdin", "-loglevel", "error", "-y",
-        "-ss", f"{start:.3f}", "-i", str(source.resolve()),
-        "-t", f"{dur:.3f}",
-        "-vf", vf,
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-        "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+        "ffmpeg",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-y",
+        "-ss",
+        f"{start:.3f}",
+        "-i",
+        str(source.resolve()),
+        "-t",
+        f"{dur:.3f}",
+        "-vf",
+        vf,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "23",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
         out.name,
     ]
     return subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
@@ -470,14 +581,25 @@ def clip_caption_lines(
     return lines
 
 
-def render_overlays(source: Path, start: float, dur: float, overlays: list, out: Path, cwd: Path) -> bool:
+def render_overlays(
+    source: Path, start: float, dur: float, overlays: list, out: Path, cwd: Path
+) -> bool:
     """Composite a prebuilt list of PNG Overlays (headline + captions) with ffmpeg's overlay filter."""
     if not overlays:
         return False
 
     cmd = [
-        "ffmpeg", "-nostdin", "-loglevel", "error", "-y",
-        "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", str(source.resolve()),
+        "ffmpeg",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-y",
+        "-ss",
+        f"{start:.3f}",
+        "-t",
+        f"{dur:.3f}",
+        "-i",
+        str(source.resolve()),
     ]
     for ov in overlays:
         cmd += ["-loop", "1", "-i", ov.name]
@@ -495,10 +617,26 @@ def render_overlays(source: Path, start: float, dur: float, overlays: list, out:
     fc = fc.rstrip(";")
 
     cmd += [
-        "-filter_complex", fc, "-map", f"[{prev}]", "-map", "0:a?",
-        "-t", f"{dur:.3f}",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-        "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+        "-filter_complex",
+        fc,
+        "-map",
+        f"[{prev}]",
+        "-map",
+        "0:a?",
+        "-t",
+        f"{dur:.3f}",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "23",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
         out.name,
     ]
     proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
@@ -514,8 +652,12 @@ def render(
 ) -> int:
     n = len(clips)
     made = 0
-    overlay_ok = overlay_captions_available()  # Pillow present → can render PNG overlays
-    caps_mode = "overlay" if overlay_ok else ("libass" if captions_supported() else "none")
+    overlay_ok = (
+        overlay_captions_available()
+    )  # Pillow present → can render PNG overlays
+    caps_mode = (
+        "overlay" if overlay_ok else ("libass" if captions_supported() else "none")
+    )
 
     for i, h in enumerate(clips, start=1):
         start, end, title = h.start, h.end, h.title
@@ -550,7 +692,9 @@ def render(
         elif caps_mode == "libass" and lines:
             srt_path = outdir / f"clip-{i}.srt"
             if write_clip_srt(segs, start, end, srt_path):
-                vf = f"{BASE_VF},subtitles={srt_path.name}:force_style='{CAPTION_STYLE}'"
+                vf = (
+                    f"{BASE_VF},subtitles={srt_path.name}:force_style='{CAPTION_STYLE}'"
+                )
                 proc = run_ffmpeg(source, start, dur, vf, out, outdir)
                 ok = proc.returncode == 0 and out.exists()
 
@@ -559,7 +703,12 @@ def render(
             ok = proc.returncode == 0 and out.exists()
 
         if not ok:
-            emit({"type": "log", "message": f"Clip {i} failed to render: {proc.stderr[:200]}"})
+            emit(
+                {
+                    "type": "log",
+                    "message": f"Clip {i} failed to render: {proc.stderr[:200]}",
+                }
+            )
             continue
 
         made += 1
@@ -580,9 +729,18 @@ def render(
 def probe_duration(path: Path) -> float:
     """Return the media duration in seconds via ffprobe (0.0 if unknown)."""
     proc = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-         "-of", "default=nokey=1:noprint_wrappers=1", str(path)],
-        capture_output=True, text=True,
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=nokey=1:noprint_wrappers=1",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
     )
     try:
         return float(proc.stdout.strip())
@@ -590,7 +748,9 @@ def probe_duration(path: Path) -> float:
         return 0.0
 
 
-def time_segment_clips(duration: float, max_clips: int, target: float = 35.0) -> list[Highlight]:
+def time_segment_clips(
+    duration: float, max_clips: int, target: float = 35.0
+) -> list[Highlight]:
     """Transcript-free segmentation: evenly spaced ~target-second windows across the video."""
     if duration <= 3:
         return []
@@ -606,7 +766,9 @@ def time_segment_clips(duration: float, max_clips: int, target: float = 35.0) ->
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Web pipeline orchestrator (emits JSON progress).")
+    ap = argparse.ArgumentParser(
+        description="Web pipeline orchestrator (emits JSON progress)."
+    )
     ap.add_argument("url")
     ap.add_argument("--max-clips", type=int, default=5)
     ap.add_argument("--out", default="output")
@@ -651,11 +813,25 @@ def main() -> None:
             clips = select_highlights(segs, args.max_clips)
         else:
             # Transcript disabled: skip transcribe + captions, segment evenly by time.
-            emit({"type": "progress", "stage": "highlights", "label": "Segmenting video (no transcript)", "pct": 60})
+            emit(
+                {
+                    "type": "progress",
+                    "stage": "highlights",
+                    "label": "Segmenting video (no transcript)",
+                    "pct": 60,
+                }
+            )
             clips = time_segment_clips(probe_duration(source), args.max_clips)
             if not clips:
                 fail("Could not segment the video into clips.")
-            emit({"type": "progress", "stage": "highlights", "label": f"Prepared {len(clips)} clip(s)", "pct": 64})
+            emit(
+                {
+                    "type": "progress",
+                    "stage": "highlights",
+                    "label": f"Prepared {len(clips)} clip(s)",
+                    "pct": 64,
+                }
+            )
             segs = []
 
         made = render(source, segs, clips, outdir, headline=args.headline)
