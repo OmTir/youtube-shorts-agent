@@ -57,16 +57,16 @@ def _listing(narration: str, lang: str, fallback_title: str) -> dict:
     return {"title": title, "description": desc, "hashtags": hashtags}
 
 
-def run(transcript_path: Path, lang: str, out_root: Path, fps: int) -> None:
+def run(text: str, lang: str, out_root: Path, fps: int) -> None:
     config.FPS = fps
     job = f"anim-{uuid.uuid4().hex[:8]}"
     outdir = out_root / job
     outdir.mkdir(parents=True, exist_ok=True)
     emit({"type": "job", "id": job})
 
-    text = transcript_path.read_text(encoding="utf-8").strip()
+    text = (text or "").strip()
     if not text:
-        fail(f"Transcript is empty: {transcript_path}")
+        fail("Transcript is empty.")
 
     # 1-2-3-4: analyse -> storyboard -> prompts -> images
     scenes = scene_generator.generate_scenes(text, outdir, lang)
@@ -146,7 +146,10 @@ def run(transcript_path: Path, lang: str, out_root: Path, fps: int) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Transcript -> animated 9:16 video.")
-    ap.add_argument("transcript", help="path to a transcript .txt file")
+    ap.add_argument("transcript", nargs="?", help="path to a transcript .txt file")
+    ap.add_argument(
+        "--text", default="", help="transcript text inline (used by the web app)"
+    )
     ap.add_argument(
         "--lang",
         default="en",
@@ -162,14 +165,22 @@ def main() -> None:
         default=config.FPS,
         help="frame rate (30 default; 60 = smoother, slower)",
     )
+    ap.add_argument(
+        "--source", default="cli", choices=["cli", "web"], help="caller (for tracking)"
+    )
     args = ap.parse_args()
 
-    transcript_path = Path(args.transcript)
-    if not transcript_path.exists():
-        fail(f"Transcript not found: {transcript_path}")
+    text = args.text.strip()
+    if not text and args.transcript:
+        transcript_path = Path(args.transcript)
+        if not transcript_path.exists():
+            fail(f"Transcript not found: {transcript_path}")
+        text = transcript_path.read_text(encoding="utf-8").strip()
+    if not text:
+        fail("Provide a transcript file path or --text.")
 
     try:
-        run(transcript_path, args.lang, Path(args.out), args.fps)
+        run(text, args.lang, Path(args.out), args.fps)
     except SystemExit:
         raise
     except Exception as exc:  # noqa: BLE001

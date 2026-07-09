@@ -9,10 +9,17 @@ export async function GET(req: Request): Promise<Response> {
   const { searchParams } = new URL(req.url);
   const modeParam = searchParams.get("mode");
   const mode =
-    modeParam === "create" ? "create" : modeParam === "script" ? "script" : "clip";
+    modeParam === "create"
+      ? "create"
+      : modeParam === "script"
+      ? "script"
+      : modeParam === "animated"
+      ? "animated"
+      : "clip";
   const url = searchParams.get("url");
   const topic = searchParams.get("topic")?.trim() ?? "";
   const scriptText = searchParams.get("script")?.trim() ?? "";
+  const transcriptText = searchParams.get("transcriptText")?.trim() ?? "";
   const title = searchParams.get("title")?.trim() ?? "";
   const broll = searchParams.get("broll")?.trim() ?? "";
   const langParam = searchParams.get("lang") ?? "en";
@@ -29,13 +36,23 @@ export async function GET(req: Request): Promise<Response> {
   if (mode === "script" && scriptText.length < 10) {
     return new Response("Missing or too-short 'script' query parameter", { status: 400 });
   }
+  if (mode === "animated" && transcriptText.length < 10) {
+    return new Response("Missing or too-short 'transcriptText' query parameter", { status: 400 });
+  }
 
   const repoRoot = path.resolve(process.cwd(), "..");
   const python = path.join(repoRoot, "venv", "bin", "python");
-  const pyFile = mode === "clip" ? "pipeline_web.py" : "make_short.py";
+  const pyFile =
+    mode === "clip"
+      ? "pipeline_web.py"
+      : mode === "animated"
+      ? "make_animated.py"
+      : "make_short.py";
   const script = path.join(repoRoot, pyFile);
   const scriptArgs =
-    mode === "create"
+    mode === "animated"
+      ? [script, "--text", transcriptText, "--lang", lang, "--out", "output", "--source", "web"]
+      : mode === "create"
       ? [script, "--topic", topic, "--lang", lang, "--out", "output", "--source", "web"]
       : mode === "script"
       ? [

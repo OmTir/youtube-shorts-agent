@@ -125,6 +125,16 @@ def generate_scenes(
     except Exception as exc:  # noqa: BLE001
         log(f"Scene LLM unavailable ({exc}); using heuristic split.")
 
+    # Coverage guard: small models often return one short scene and silently drop the rest of
+    # the transcript. If the scenes don't cover most of the source words, fall back to the
+    # heuristic split, which is guaranteed verbatim and complete.
+    covered = sum(len(str(it.get("narration") or "").split()) for it in raw)
+    if raw and covered < 0.7 * total_words:
+        log(
+            f"Scene LLM covered only {covered}/{total_words} words — using full-coverage split."
+        )
+        raw = []
+
     if not raw:
         log("Scene analysis fell back to sentence grouping.")
         raw = _heuristic_scenes(text)

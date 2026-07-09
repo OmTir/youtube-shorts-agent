@@ -12,9 +12,15 @@ type Stage =
   | "script"
   | "voiceover"
   | "captions"
-  | "visuals";
+  | "visuals"
+  | "scenes"
+  | "storyboard"
+  | "prompts"
+  | "images"
+  | "animate"
+  | "music";
 
-type Mode = "clip" | "create" | "script";
+type Mode = "clip" | "create" | "script" | "animated";
 
 type StageStatus = "pending" | "active" | "done";
 
@@ -59,6 +65,14 @@ const CREATE_STAGES: { key: Stage; label: string }[] = [
   { key: "voiceover", label: "Voiceover" },
   { key: "captions", label: "Captions" },
   { key: "render", label: "Compose" },
+];
+
+const ANIMATED_STAGES: { key: Stage; label: string }[] = [
+  { key: "scenes", label: "Scenes" },
+  { key: "images", label: "Images" },
+  { key: "voiceover", label: "Voiceover" },
+  { key: "animate", label: "Animate" },
+  { key: "render", label: "Render" },
 ];
 
 const MAX_CLIP_OPTIONS = [3, 5, 8, 10];
@@ -205,11 +219,17 @@ export default function Home() {
   const [script, setScript] = useState("");
   const [scriptTitle, setScriptTitle] = useState("");
   const [broll, setBroll] = useState("");
+  const [animText, setAnimText] = useState("");
   const [lang, setLang] = useState("en");
   const [maxClips, setMaxClips] = useState(5);
   const [transcript, setTranscript] = useState(true);
 
-  const STAGES = mode === "clip" ? CLIP_STAGES : CREATE_STAGES;
+  const STAGES =
+    mode === "clip"
+      ? CLIP_STAGES
+      : mode === "animated"
+      ? ANIMATED_STAGES
+      : CREATE_STAGES;
 
   const [isRunning, setIsRunning] = useState(false);
   const [jobId, setJobId] = useState<string | null>(null);
@@ -239,8 +259,15 @@ export default function Home() {
   const urlValid = useMemo(() => looksLikeUrl(url), [url]);
   const topicValid = topic.trim().length >= 3;
   const scriptValid = script.trim().length >= 10;
+  const animValid = animText.trim().length >= 10;
   const inputValid =
-    mode === "clip" ? urlValid : mode === "create" ? topicValid : scriptValid;
+    mode === "clip"
+      ? urlValid
+      : mode === "create"
+      ? topicValid
+      : mode === "animated"
+      ? animValid
+      : scriptValid;
   const canSubmit = inputValid && !isRunning;
 
   const stageStatus = useCallback(
@@ -283,6 +310,10 @@ export default function Home() {
       const endpoint =
         mode === "create"
           ? `/api/generate?mode=create&topic=${encodeURIComponent(topic)}&lang=${lang}`
+          : mode === "animated"
+          ? `/api/generate?mode=animated&transcriptText=${encodeURIComponent(
+              animText
+            )}&lang=${lang}`
           : mode === "script"
           ? `/api/generate?mode=script&script=${encodeURIComponent(
               script
@@ -380,6 +411,7 @@ export default function Home() {
       script,
       scriptTitle,
       broll,
+      animText,
       lang,
       maxClips,
       transcript,
@@ -457,6 +489,16 @@ export default function Home() {
               disabled={isRunning}
             >
               From script
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === "animated"}
+              className={`mode-btn ${mode === "animated" ? "is-active" : ""}`}
+              onClick={() => setMode("animated")}
+              disabled={isRunning}
+            >
+              Animated video
             </button>
           </div>
 
@@ -539,7 +581,7 @@ export default function Home() {
               <option value="ar">Arabic</option>
             </select>
           </div>
-          ) : (
+          ) : mode === "script" ? (
           <div className="script-fields">
             <textarea
               className="script-textarea"
@@ -593,6 +635,32 @@ export default function Home() {
               />
             </div>
           </div>
+          ) : (
+          <div className="script-fields">
+            <textarea
+              className="script-textarea"
+              placeholder="Paste a transcript — it's split into scenes, each with its own AI visual, voiceover and captions."
+              value={animText}
+              onChange={(e) => setAnimText(e.target.value)}
+              disabled={isRunning}
+              aria-label="Transcript"
+              rows={6}
+              spellCheck={false}
+            />
+            <div className="forge-row">
+              <select
+                className="lang-select"
+                value={lang}
+                onChange={(e) => setLang(e.target.value)}
+                disabled={isRunning}
+                aria-label="Voiceover language"
+              >
+                <option value="en">English</option>
+                <option value="hi">Hindi</option>
+                <option value="ar">Arabic</option>
+              </select>
+            </div>
+          </div>
           )}
 
           {mode === "clip" && (
@@ -625,12 +693,20 @@ export default function Home() {
             {isRunning ? (
               <>
                 <span className="spinner" />{" "}
-                {mode === "clip" ? "Forging shorts…" : "Creating short…"}
+                {mode === "clip"
+                  ? "Forging shorts…"
+                  : mode === "animated"
+                  ? "Animating video…"
+                  : "Creating short…"}
               </>
             ) : (
               <>
                 <SparkIcon />{" "}
-                {mode === "clip" ? "Generate Shorts" : "Create Short"}
+                {mode === "clip"
+                  ? "Generate Shorts"
+                  : mode === "animated"
+                  ? "Animate Video"
+                  : "Create Short"}
               </>
             )}
           </button>
@@ -649,6 +725,13 @@ export default function Home() {
               Your script, read aloud with captions over cinematic stock b-roll — spoken in the
               language you pick (auto-translated if your script is in another language). Leave
               keywords blank and we&apos;ll choose visuals for you.
+            </p>
+          )}
+          {mode === "animated" && (
+            <p className="hint">
+              A fully synthetic animated Short: the transcript is split into scenes, each gets an
+              AI image (ComfyUI/SDXL if running, else stock photo), motion, voiceover, captions and
+              a mood-matched music bed. No source footage needed.
             </p>
           )}
         </form>
