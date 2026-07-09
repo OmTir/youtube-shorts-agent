@@ -1,0 +1,9 @@
+# Never commit media; keep the folder structure + README only.
+*.mp3
+*.wav
+*.m4a
+*.aac
+*.ogg
+*.flac
+*.opus
+!.gitkeep

@@ -42,6 +42,43 @@ URL ─▶ download ─▶ transcribe ─▶ select highlights ─▶ cut & refr
 
 Shared data structures live in `src/models.py`.
 
+## Transcript-to-Animated-Video Generator (`src/animated/`)
+
+A second, independent pipeline: a plain transcript → a fully synthetic animated Short
+(no source footage). Entry: `python make_animated.py input/transcript.txt` (emits the same
+NDJSON progress protocol). It reuses the proven local building blocks — the Ollama client,
+Kokoro/Piper TTS, Pexels B-roll, Pillow caption overlays, and ffmpeg helpers — from
+`make_short.py` / `captions_overlay.py`.
+
+```
+transcript ─▶ scenes ─▶ storyboard ─▶ image prompts ─▶ images ─▶ voiceover
+             (LLM)      (emotion map)  (SDXL/FLUX text) (ComfyUI/  (Kokoro/Piper)
+                                                         B-roll/gradient)
+   ─▶ motion ─▶ captions ─▶ compose per scene ─▶ concat ─▶ music bed ─▶ final_video.mp4
+     (ffmpeg    (SRT +      (grade+vignette+                (emotion→track,   (1080x1920,
+      zoompan)   burn-in)     overlay)                       ducked)           H264/AAC)
+```
+
+| Stage        | Module                            | In → Out                                   |
+|--------------|-----------------------------------|--------------------------------------------|
+| Scenes       | `src/animated/scene_generator.py` | transcript → `Scene[]` (emotion, duration) |
+| Storyboard   | `…/storyboard_generator.py`       | scenes → camera/animation/transition       |
+| Prompts      | `…/prompt_generator.py`           | scenes → SDXL/FLUX prompts                 |
+| Images       | `…/image_generator.py`            | prompts → PNG per scene (ComfyUI/fallback) |
+| Motion       | `…/animation_engine.py`           | image → silent scene clip (ffmpeg zoompan) |
+| Captions     | `…/caption_generator.py`          | scenes → timed lines + `final.srt`         |
+| Music        | `…/music_engine.py`               | `music/<emotion>/` → ducked bed            |
+| Compose      | `…/scene_composer.py`             | motion+voice+captions → `scene_final_*`    |
+| Render       | `…/renderer.py`                   | scenes → `final_video.mp4`                 |
+| Orchestrate  | `make_animated.py`                | transcript → finished Short in `output/`   |
+
+Design notes: **AI images are optional** — ComfyUI (SDXL) at `COMFYUI_HOST` is used when
+reachable, else Pexels stock photos, else generated gradients, so a video always renders.
+Motion is ffmpeg-first (no moviepy/opencv). Music is user-supplied royalty-free tracks in
+`music/<emotion>/`. Shared dataclasses live in `src/animated/models.py`; settings in
+`src/animated/config.py`. Open for later phases: LLM-driven storyboard, richer motion
+(parallax/particles), scene transitions (xfade), word-level karaoke captions, web mode + DB.
+
 ## Design principles
 - Each stage is independently runnable and idempotent (skip if output exists).
 - Stages pass explicit file paths + small dataclasses, never hidden state.
