@@ -28,22 +28,32 @@ SCENE_MAX = float(os.environ.get("ANIMATED_SCENE_MAX", "8.0"))
 WORDS_PER_SEC = float(os.environ.get("ANIMATED_WPS", "2.6"))  # speaking-rate estimate
 
 # --- ComfyUI (optional local Stable Diffusion) ---
+# Defaults tuned for an SD 1.5 cartoon/illustration checkpoint, which is what runs on an
+# 8GB Apple-Silicon machine (SDXL needs ~12-16GB). Point COMFYUI_MODEL at any checkpoint in
+# ComfyUI/models/checkpoints. For SDXL on a bigger machine, also bump COMFYUI_W/H to 832x1216.
 COMFYUI_HOST = os.environ.get("COMFYUI_HOST", "http://127.0.0.1:8188")
-COMFYUI_MODEL = os.environ.get("COMFYUI_MODEL", "sd_xl_base_1.0.safetensors")
-COMFYUI_STEPS = int(os.environ.get("COMFYUI_STEPS", "25"))
+COMFYUI_MODEL = os.environ.get("COMFYUI_MODEL", "dreamlike-anime-1.0.safetensors")
+COMFYUI_STEPS = int(os.environ.get("COMFYUI_STEPS", "26"))
 COMFYUI_CFG = float(os.environ.get("COMFYUI_CFG", "7.0"))
 COMFYUI_SAMPLER = os.environ.get("COMFYUI_SAMPLER", "dpmpp_2m")
 COMFYUI_SCHEDULER = os.environ.get("COMFYUI_SCHEDULER", "karras")
-# SDXL-friendly portrait latent (2:3); upscaled/cropped to 1080x1920 during animation.
-COMFYUI_W = int(os.environ.get("COMFYUI_W", "832"))
-COMFYUI_H = int(os.environ.get("COMFYUI_H", "1216"))
+# SD1.5-friendly portrait latent (2:3); upscaled/cropped to 1080x1920 during animation.
+COMFYUI_W = int(os.environ.get("COMFYUI_W", "512"))
+COMFYUI_H = int(os.environ.get("COMFYUI_H", "768"))
 COMFYUI_TIMEOUT = int(
     os.environ.get("COMFYUI_TIMEOUT", "600")
 )  # seconds to wait per image
+# A cartoon style nudge prepended to every image prompt (keeps the look consistent across
+# scenes so a character reads as the same drawn style throughout).
+COMFYUI_STYLE = os.environ.get(
+    "COMFYUI_STYLE", "storybook cartoon illustration, cute, vibrant, clean lineart, "
+)
+# Push the illustration look and away from photoreal / malformed anatomy.
 COMFYUI_NEGATIVE = os.environ.get(
     "COMFYUI_NEGATIVE",
-    "blurry, low quality, low resolution, watermark, text, signature, deformed, "
-    "extra limbs, disfigured, ugly, jpeg artifacts, oversaturated",
+    "photo, photograph, realistic, 3d render, blurry, low quality, low resolution, "
+    "watermark, text, signature, deformed, extra limbs, disfigured, bad anatomy, ugly, "
+    "jpeg artifacts, oversaturated",
 )
 
 # --- Background music ---

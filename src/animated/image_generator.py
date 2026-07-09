@@ -238,7 +238,7 @@ def generate_images(scenes: list[Scene], outdir: Path) -> list[Scene]:
     imgdir.mkdir(parents=True, exist_ok=True)
     use_comfy = comfyui_available()
     if use_comfy:
-        log("ComfyUI reachable — generating AI images (SDXL).")
+        log(f"ComfyUI reachable — generating AI images ({config.COMFYUI_MODEL}).")
     else:
         log("ComfyUI not reachable — using stock photo / gradient fallback.")
 
@@ -250,8 +250,10 @@ def generate_images(scenes: list[Scene], outdir: Path) -> list[Scene]:
         made = False
 
         if use_comfy:
+            # Prepend the cartoon style so every scene renders in one consistent drawn look.
+            styled = f"{config.COMFYUI_STYLE}{sc.prompt}"
             for attempt in range(config.RETRY_ATTEMPTS):
-                if _comfyui_generate(sc.prompt, sc.scene_id * 1000 + 7 + attempt, dest):
+                if _comfyui_generate(styled, sc.scene_id * 1000 + 7 + attempt, dest):
                     made = True
                     break
 

@@ -72,12 +72,30 @@ transcript ─▶ scenes ─▶ storyboard ─▶ image prompts ─▶ images �
 | Render       | `…/renderer.py`                   | scenes → `final_video.mp4`                 |
 | Orchestrate  | `make_animated.py`                | transcript → finished Short in `output/`   |
 
-Design notes: **AI images are optional** — ComfyUI (SDXL) at `COMFYUI_HOST` is used when
+Design notes: **AI images are optional** — ComfyUI at `COMFYUI_HOST` is used when
 reachable, else Pexels stock photos, else generated gradients, so a video always renders.
 Motion is ffmpeg-first (no moviepy/opencv). Music is user-supplied royalty-free tracks in
 `music/<emotion>/`. Shared dataclasses live in `src/animated/models.py`; settings in
 `src/animated/config.py`. Open for later phases: LLM-driven storyboard, richer motion
 (parallax/particles), scene transitions (xfade), word-level karaoke captions, web mode + DB.
+
+### Local AI image generation (ComfyUI)
+
+Stock photos can't draw a fictional character (e.g. a cartoon cloud), so for
+character-driven or stylised videos you want real image generation. On 8GB Apple Silicon
+that means **SD 1.5** (SDXL needs ~12–16GB) via a local ComfyUI server:
+
+```
+git clone https://github.com/comfyanonymous/ComfyUI ~/ComfyUI
+python3 -m venv ~/ComfyUI/venv && ~/ComfyUI/venv/bin/pip install torch torchvision torchaudio -r ~/ComfyUI/requirements.txt
+# a cartoon SD1.5 checkpoint into ~/ComfyUI/models/checkpoints/ (e.g. dreamlike-anime-1.0.safetensors)
+bash scripts/comfyui.sh          # start it (opt-in; ~2–4GB RAM, --lowvram)
+```
+
+`make_animated.py` auto-detects the server and generates one drawn still per scene
+(`COMFYUI_MODEL`, `COMFYUI_W/H`, `COMFYUI_STYLE`, `COMFYUI_NEGATIVE` in `config.py` /
+`.env`). Generation is ~30–90s per image on an M1 — fine for a handful of scenes. When
+ComfyUI is off, the stock/gradient fallback still produces a video.
 
 ## Design principles
 - Each stage is independently runnable and idempotent (skip if output exists).
