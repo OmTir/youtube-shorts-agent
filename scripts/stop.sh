@@ -6,5 +6,8 @@ pkill -f "next-server" 2>/dev/null
 echo "■ Stopping Ollama…"
 pkill -f "ollama serve" 2>/dev/null
 pkill -f "ollama runner" 2>/dev/null
+echo "■ Stopping ComfyUI (if running)…"
+pkill -f "ComfyUI/main.py" 2>/dev/null
+pkill -f "ComfyUI/venv/bin/python main.py" 2>/dev/null
 sleep 1
 echo "✓ Stopped."
