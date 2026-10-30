@@ -13,7 +13,7 @@ ruff
 # NOT pip-installed — install separately:
 #   ffmpeg  -> brew install ffmpeg      (also provides libav* that PyAV/faster-whisper build against)
 #   ollama  -> brew install ollama      (local LLM runtime)
-#   model   -> ollama pull qwen3:8b     (highlight-selection LLM)
+#   model   -> ollama pull llama3.2:3b  (default script / highlight LLM; override with OLLAMA_MODEL)
 piper-tts        # local neural text-to-speech for faceless voiceovers
 arabic-reshaper  # shape Arabic text for correct burned captions (no libraqm)
 python-bidi      # right-to-left ordering for Arabic captions

@@ -8,10 +8,17 @@ the repo-root ``.env`` (loaded by ``make_short._load_env`` before this module is
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 # Repo root: src/animated/config.py -> parents[2].
 REPO = Path(__file__).resolve().parents[2]
+
+# Shared brand kit (fonts/colours/pacing/audio) lives at the repo root — import it so the
+# animated pipeline paces and sounds the same as the others.
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+import brand  # noqa: E402
 
 # --- Output geometry (YouTube Shorts) ---
 VIDEO_W = 1080
@@ -22,10 +29,12 @@ FPS = int(
 
 # --- Scene sizing ---
 # Target seconds per scene before the real voiceover duration is known; the actual scene
-# length is set from its synthesized narration, then clamped into this range.
-SCENE_MIN = float(os.environ.get("ANIMATED_SCENE_MIN", "2.5"))
-SCENE_MAX = float(os.environ.get("ANIMATED_SCENE_MAX", "8.0"))
-WORDS_PER_SEC = float(os.environ.get("ANIMATED_WPS", "2.6"))  # speaking-rate estimate
+# length is set from its synthesized narration, then clamped into this range. Defaults come
+# from the shared brand kit (fast, consistent pacing) and can still be overridden per-env.
+SCENE_MIN = float(os.environ.get("ANIMATED_SCENE_MIN", str(brand.SCENE_MIN)))
+SCENE_MAX = float(os.environ.get("ANIMATED_SCENE_MAX", str(brand.SCENE_MAX)))
+WORDS_PER_SEC = float(os.environ.get("ANIMATED_WPS", str(brand.WORDS_PER_SEC)))
+MOTION_ZOOM = float(os.environ.get("ANIMATED_MOTION_ZOOM", str(brand.MOTION_ZOOM)))
 
 # --- ComfyUI (optional local Stable Diffusion) ---
 # Defaults tuned for an SD 1.5 cartoon/illustration checkpoint, which is what runs on an
@@ -59,9 +68,9 @@ COMFYUI_NEGATIVE = os.environ.get(
 # --- Background music ---
 # Drop royalty-free tracks into music/<emotion>/ (motivational, serious, suspense, happy,
 # educational). Empty folders simply mean "no music bed" — the pipeline still renders.
-MUSIC_DIR = Path(os.environ.get("ANIMATED_MUSIC_DIR", str(REPO / "music")))
+MUSIC_DIR = Path(os.environ.get("ANIMATED_MUSIC_DIR", str(brand.MUSIC_DIR)))
 MUSIC_VOLUME = float(
-    os.environ.get("ANIMATED_MUSIC_VOLUME", "0.16")
+    os.environ.get("ANIMATED_MUSIC_VOLUME", str(brand.MUSIC_VOLUME))
 )  # bed level before ducking
 
 # --- Retry ---

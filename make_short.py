@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -30,6 +31,11 @@ from pathlib import Path
 
 import captions_overlay as cap
 import pipeline_db
+import audio_branding
+import brand
+import copy_style
+import fact_gate
+import thumbnail
 from pipeline_web import finalize_hashtags
 
 
@@ -104,33 +110,64 @@ SCRIPT_SCHEMA = {
         "script": {"type": "array", "items": {"type": "string"}},
         "description": {"type": "string"},
         "hashtags": {"type": "array", "items": {"type": "string"}},
+        "thumb_text": {"type": "string"},
         "broll_queries": {"type": "array", "items": {"type": "string"}},
     },
     "required": ["title", "script", "hashtags", "broll_queries"],
 }
 
-SCRIPT_PROMPT = """You are a scriptwriter for faceless short-form videos in the Business / SaaS / AI niche.
-Write a punchy spoken script for a 30-45 second vertical Short about: {topic}
-
+SCRIPT_PROMPT = """You are a scriptwriter for faceless short-form videos about <<CHANNEL_NICHE>>.
+Write a punchy spoken script for a TIGHT ~20-24 second vertical Short (never over 26s) about: {topic}
+{facts}
 Write the title and EVERY script sentence in {language}.
 {script_rules}
-The "script" field MUST be an array of 6 to 8 spoken sentences (90-120 words total), in order:
-1) a scroll-stopping hook,
-2-6) concrete, valuable points (tips, facts, steps) — conversational, specific, no fluff,
-last) a short call to action.
-Each sentence 10-20 words, plain text to be read aloud. NO emojis, NO bullet symbols, NO numbering.
+The "script" field MUST be an array of 4 to 5 spoken sentences (54-62 words total) that
+follow this retention structure, IN ORDER:
+1) HOOK (0-3s): <<HOOK_GUIDANCE>>
+2) PAYOFF (3-11s): pay off the hook IMMEDIATELY with the single most concrete fact — NO slow
+   build-up, and NO "but here's what most people don't know" tease that never delivers. If there is
+   a twist, STATE it rather than promising it. TIE IT TO THE VIEWER'S MONEY.
+3) DETAIL (11-18s): one more concrete specific that deepens the payoff — a second item, a rival
+   brand's version, a date, or who it affects. Still a statement, never a tease.
+4) ENDING (18-24s): an easy, opinion-based QUESTION that makes people COMMENT (e.g. "Would you shop
+   there? Comment below." / "Costco or Walmart — which wins?"). Prefer a real question over a generic CTA.
+Do NOT add a subscribe line — the video ends on the question.
+EVERY SENTENCE MUST CARRY A NEW FACT. A longer script is only allowed because there is MORE to
+say, never because sentences are padded. No sentence may merely promise, tease, or set up
+information that a later sentence delivers. If you cannot fill the length with real facts from
+the material above, write FEWER sentences rather than padding.
+BANNED ANYWHERE IN THE SCRIPT, not just the opening: "did you know", "the answer might surprise
+you", "you won't believe", "let's dive into", "let's take a look", "here's what most people don't
+know", "stay tuned", "the truth is", "the answer may shock you", "keep watching". A sentence
+containing any of these is a failed sentence — replace it with a concrete fact.
+THE LAST SENTENCE MUST BE A QUESTION addressed to the viewer. This is not optional: a script that
+ends on a statement is wrong, however good the facts are. Count it as one of your sentences.
+<<CHANNEL_NAME>>'s SIGNATURE ANGLE: every script must connect the news to an ordinary American's wallet — what
+it could cost or save THEM. Keep it tight — every sentence 11-15 words, fast-paced, plain text
+to be read aloud. NO emojis, NO bullet symbols, NO numbering.
 {extra}
-Also provide:
-- title: catchy, max 8 words, in {language} (same script rules as above).
-- description: one line, in {language}.
-- hashtags: 6-8 lowercase tags, no '#'.
+Also provide (title, description and thumb_text in {language}; hashtags and broll_queries in English):
+- title: <<TITLE_GUIDANCE>>
+- description: <<DESCRIPTION_GUIDANCE>>
+- hashtags: <<HASHTAG_GUIDANCE>>
+- thumb_text: <<THUMB_TEXT_GUIDANCE>>
 - broll_queries: 4 short visual search terms — ALWAYS IN ENGLISH (they are stock-footage search
-  terms) — for MODERN, visually striking, cinematic scenes (well-lit, dynamic, beautiful),
-  e.g. "city skyline timelapse", "neon server room", "slow motion coffee pour".
+  terms) — that literally DEPICT THIS SCRIPT'S subject (not generic filler). Be specific and
+  unambiguous: avoid bare words like "money" or "city". Name the country/context when it matters —
+  for a U.S. topic use American imagery (e.g. "US dollar bills counting", "american supermarket
+  aisle", "wall street trading floor"). Modern, well-lit, cinematic.
 
-Return JSON only with keys: title, script, description, hashtags, broll_queries.
+Return JSON only with keys: title, script, description, hashtags, thumb_text, broll_queries.
 Topic: {topic}
-"""
+""".replace("<<CHANNEL_NICHE>>", brand.CHANNEL_NICHE).replace(
+    "<<CHANNEL_NAME>>", brand.CHANNEL_NAME or "This channel"
+).replace(
+    "<<HOOK_GUIDANCE>>", brand.HOOK_GUIDANCE
+).replace(
+    "<<TITLE_GUIDANCE>>", copy_style.TITLE_GUIDANCE
+).replace("<<DESCRIPTION_GUIDANCE>>", copy_style.DESCRIPTION_GUIDANCE).replace(
+    "<<HASHTAG_GUIDANCE>>", copy_style.HASHTAG_GUIDANCE
+).replace("<<THUMB_TEXT_GUIDANCE>>", copy_style.THUMB_TEXT_GUIDANCE)
 
 # Per-language purity rules. Small models code-switch into English/other languages, which the
 # native-language TTS voice then mispronounces. These force a single, TTS-readable script.
@@ -257,15 +294,113 @@ def _sanitize_native(text: str, lang: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def write_script(topic: str, lang: str = "en") -> dict:
+# No spoken branded outro. It used to close every Trending short with a subscribe ask, which
+# turned out to be dead weight: average view duration is a few seconds on ~22s videos, so an ask
+# at ~18s reaches almost nobody.
+# Worse, it cost ~3.3s of runtime, lowering the completion percentage that actually ranks a Short.
+# Ending on the script's own comment-question is both shorter and the stronger engagement signal.
+# There is no spoken branded INTRO either — the hook must own the first ~3 seconds.
+TRENDING_OUTRO = ""
+
+
+# Spoken-word budget for the script BODY, sized to land the whole voiceover near 21-24s.
+# Measured, not assumed: 59-65 spoken words run 20.7-23.7s (2.67-2.85 words/sec), so ~54 body
+# words plus a ~9-word closing question lands in that band.
+# An earlier retune cut this to 26 words (~13s) on the theory that shorter clips complete more
+# often. In practice the best-performing Shorts were all 21-24s, so the budget matches what
+# actually wins. Applied to BOTH the generated and verbatim --script paths.
+SCRIPT_WORD_BUDGET = int(os.environ.get("BRAND_SCRIPT_WORD_BUDGET", "50"))
+
+
+def _ensure_question_last(lines: list[str]) -> list[str]:
+    """Move the script's question to the end so the video closes on the comment prompt.
+
+    The prompt demands a question as the final sentence and the local model keeps stranding it in
+    the middle, ending instead on a flat statement — which is how a Short gets views and zero
+    comments. When a question exists somewhere, relocating it is lossless and deterministic; when
+    none exists there is nothing to invent, so the script is returned untouched.
+    """
+    lines = [s for s in lines if s and s.strip()]
+    if len(lines) < 2 or lines[-1].rstrip().endswith("?"):
+        return lines
+    for i in range(len(lines) - 2, -1, -1):
+        if lines[i].rstrip().endswith("?"):
+            moved = lines[i]
+            return [*lines[:i], *lines[i + 1:], moved]
+    return lines
+
+
+def _cap_body_words(lines: list[str], budget: int = 48) -> list[str]:
+    """Trim the script body to ~budget words, always keeping the LAST line (the ending question).
+
+    Keeps whole opening sentences until the budget is hit, then appends the ending — so the Short
+    stays ~25-30s even when the model overshoots. A no-op when the body is already within budget.
+    """
+    lines = [s for s in lines if s and s.strip()]
+    if len(lines) <= 1:
+        return lines
+    ending = lines[-1]
+    kept: list[str] = []
+    used = 0
+    for s in lines[:-1]:
+        w = len(s.split())
+        if kept and used + w > budget:
+            break
+        kept.append(s)
+        used += w
+    kept.append(ending)
+    return kept
+
+
+def _facts_block(headlines: list[str]) -> str:
+    """Format current news headlines as a grounding block for the script prompt (empty if none)."""
+    heads = [h.strip() for h in headlines if h and h.strip()][:8]
+    if not heads:
+        return ""
+    return (
+        "\nCURRENT FACTS — recent U.S. news headlines about this topic. Base the script ONLY on "
+        "facts supported by these headlines; do NOT invent statistics, dates, dollar amounts, or "
+        "quotes that aren't here. Ignore any headline unrelated to the topic:\n"
+        + "\n".join(f"- {h}" for h in heads)
+        + "\n"
+    )
+
+
+def _spoken_lines(data: dict) -> list[str]:
+    """Every narrated line of a generated script — the text the fact gate scrutinises."""
+    sc = data.get("script")
+    if isinstance(sc, list) and sc:
+        return [str(s).strip() for s in sc if str(s).strip()]
+    return [p for p in re.split(r"(?<=[.!?])\s+", _narration_from(data).strip()) if p]
+
+
+def write_script(
+    topic: str, lang: str = "en", intro: str = "", outro: str = "", hook: str = "",
+    facts: str = "", broll: str = ""
+) -> dict:
     emit({"type": "progress", "stage": "script", "label": "Writing script", "pct": 8})
     language = LANG_NAMES.get(lang, "English")
     rules = SCRIPT_RULES.get(lang, "")
+    # A custom hook (if given) replaces the HOOK beat and OPENS the video — the scroll-stopping line
+    # must own the first ~3 seconds. Any branded outro is appended AFTER the script's own ending, so
+    # it never touches the opening. Either way, always end on a comment-driving question.
+    if hook:
+        extra = (
+            "Do NOT write your own HOOK — a custom opening hook is supplied as the first line. Start "
+            "from the CURIOSITY beat, and END with an easy, opinion-based QUESTION that drives comments."
+        )
+    else:
+        extra = (
+            "Open with the strongest possible HOOK in the very first sentence, and END with an easy, "
+            "opinion-based QUESTION that makes viewers comment (e.g. 'Would you...? Comment below.')."
+        )
     # Hybrid: English uses the fast default model; non-English uses the (stronger) translate model
     # for better native grammar — only matters when OLLAMA_TRANSLATE_MODEL differs from OLLAMA_MODEL.
     gen_model = TRANSLATE_MODEL if lang != "en" else None
     data = ollama_json(
-        SCRIPT_PROMPT.format(topic=topic, language=language, script_rules=rules, extra=""),
+        SCRIPT_PROMPT.format(
+            topic=topic, language=language, script_rules=rules, extra=extra, facts=facts
+        ),
         SCRIPT_SCHEMA,
         temperature=0.6,
         model=gen_model,
@@ -273,14 +408,15 @@ def write_script(topic: str, lang: str = "en") -> dict:
     narration = _narration_from(data)
 
     # The small model sometimes writes too little; nudge once for a fuller script.
-    if len(narration.split()) < 40:
+    if len(narration.split()) < 24:
         emit({"type": "progress", "stage": "script", "label": "Expanding script", "pct": 12})
         data = ollama_json(
             SCRIPT_PROMPT.format(
                 topic=topic,
                 language=language,
                 script_rules=rules,
-                extra="IMPORTANT: write the FULL 6-8 sentences (90-120 words). Do not stop after one line.",
+                extra="IMPORTANT: write the FULL 4-5 sentences (54-62 words), ending on a question.",
+                facts=facts,
             ),
             SCRIPT_SCHEMA,
             temperature=0.7,
@@ -303,12 +439,55 @@ def write_script(topic: str, lang: str = "en") -> dict:
                     script_rules=rules,
                     extra=f"Your previous draft used English letters or digits. REWRITE entirely in "
                           f"{language} native script ONLY — zero Latin letters, spell all numbers as words.",
+                    facts=facts,
                 ),
                 SCRIPT_SCHEMA,
                 temperature=0.5,
                 model=gen_model,
             )
             narration = _narration_from(data) or narration
+
+    # Factual gate. Pushed to open with a concrete specific, this model invents one — it produced
+    # "Avis is quietly adding a $10 daily fee" and "Shell is quietly raising its fuel prices" from
+    # headlines naming neither. Four promptings each moved the failure instead of removing it, so
+    # the output is checked and regenerated against the specific complaint. English only; see
+    # fact_gate.check().
+    if lang == "en":
+        for attempt in range(fact_gate.ATTEMPTS):
+            report = fact_gate.check(_spoken_lines(data), data.get("title", ""), facts, topic)
+            if report.ok:
+                break
+            emit({"type": "log", "message": f"Fact gate: {report.summary()} — rewriting."})
+            emit({"type": "progress", "stage": "script",
+                  "label": "Checking claims against sources", "pct": 13 + attempt})
+            final_try = attempt == fact_gate.ATTEMPTS - 1
+            data = ollama_json(
+                SCRIPT_PROMPT.format(
+                    topic=topic,
+                    language=language,
+                    script_rules=rules,
+                    # The last attempt stops negotiating and bans specifics outright: a plainer
+                    # true hook beats a punchier invented one.
+                    extra=fact_gate.NO_SPECIFICS_PROMPT if final_try else report.correction_prompt(),
+                    facts=facts,
+                ),
+                SCRIPT_SCHEMA,
+                temperature=0.4,
+                model=gen_model,
+            )
+            narration = _narration_from(data) or narration
+        else:
+            report = fact_gate.check(_spoken_lines(data), data.get("title", ""), facts, topic)
+            if not report.ok and fact_gate.STRICT:
+                fail(
+                    f"Script kept asserting claims the sources do not support ({report.summary()}). "
+                    "Refusing to render — publishing a false claim about a real business is worse "
+                    "than shipping nothing. Try a topic with better news coverage, or set "
+                    "FACT_GATE_STRICT=0 to render it anyway and review by hand."
+                )
+            if not report.ok:
+                emit({"type": "log", "message":
+                      f"WARNING — unsourced claims left in: {report.summary()}. Review before publishing."})
 
     if not narration:
         fail("Script had no narration.")
@@ -319,17 +498,45 @@ def write_script(topic: str, lang: str = "en") -> dict:
     else:
         data["script_lines"] = [p.strip() for p in re.split(r"(?<=[.!?।])\s+", narration) if p.strip()]
 
+    # Hard length cap: the small model overshoots the word limit. Keep the opening sentences up to a
+    # word budget, ALWAYS preserving the last line (the comment-question ending). At ~2.7 words/sec
+    # a 26-word budget lands the voiceover near 12-15s — chosen because average view duration was
+    # 4.9s, so completion percentage (not length) is what a Short is ranked on.
+    data["script_lines"] = _ensure_question_last(data["script_lines"])
+    data["script_lines"] = _cap_body_words(data["script_lines"], budget=SCRIPT_WORD_BUDGET)
+
     # Deterministic native-script cleanup so the TTS voice and captions read identical, clean text.
     if lang in SCRIPT_RULES:
         data["title"] = _sanitize_native(data["title"], lang)
         data["script_lines"] = [_sanitize_native(s, lang) for s in data["script_lines"]]
         if data.get("description"):
             data["description"] = _sanitize_native(data["description"], lang)
+        if data.get("thumb_text"):
+            data["thumb_text"] = _sanitize_native(data["thumb_text"], lang)
+        narration = " ".join(data["script_lines"])
+
+    # HOOK FIRST: a custom hook opens the video (owns the first ~3s). A branded outro (Trending) is
+    # appended AFTER the script's own comment-question ending. (intro is unused now — kept for API
+    # compatibility; there is no spoken branded intro.)
+    lead = [s.strip() for s in (intro, hook) if s.strip()]
+    if lead:
+        data["script_lines"] = [*lead, *data["script_lines"]]
+    if outro.strip():
+        data["script_lines"] = [*data["script_lines"], outro.strip()]
+    if lead or outro.strip():
         narration = " ".join(data["script_lines"])
 
     data["narration"] = narration
     if not (data.get("description") or "").strip():
         data["description"] = data["title"]
+    data["thumb_text"] = (data.get("thumb_text") or "").strip() or copy_style.thumb_text_from_title(
+        data["title"]
+    )
+    # Prefer caller-supplied b-roll keywords (topic-relevant footage); else the model's picks.
+    # Then qualify country-ambiguous terms (e.g. "money") so the b-roll matches the script's context.
+    supplied = [q.strip() for q in broll.split(",") if q.strip()]
+    queries = supplied or [str(q).strip() for q in (data.get("broll_queries") or []) if str(q).strip()]
+    data["broll_queries"] = _specify_broll_queries(queries, lang)
     emit(
         {
             "type": "progress",
@@ -347,6 +554,7 @@ _LISTING_SCHEMA = {
         "title": {"type": "string"},
         "description": {"type": "string"},
         "hashtags": {"type": "array", "items": {"type": "string"}},
+        "thumb_text": {"type": "string"},
         "broll_queries": {"type": "array", "items": {"type": "string"}},
     },
     "required": ["title", "description", "hashtags", "broll_queries"],
@@ -361,11 +569,18 @@ def derive_listing(narration: str, lang: str) -> dict:
     language = LANG_NAMES.get(lang, "English")
     model = TRANSLATE_MODEL if lang in SCRIPT_RULES else OLLAMA_MODEL
     prompt = (
-        f"For this short video script return JSON with: a CATCHY YouTube Short title (max 8 words, "
-        f"in {language}); a single-line description (in {language}); 6-8 lowercase hashtags (no '#'); "
-        f"and 4 short ENGLISH b-roll search terms for modern, cinematic stock footage. "
+        f"For this short video script return JSON (title, description and thumb_text in {language}; "
+        f"hashtags and broll_queries in English).\n"
+        f"- title: {copy_style.TITLE_GUIDANCE}\n"
+        f"- description: {copy_style.DESCRIPTION_GUIDANCE}\n"
+        f"- hashtags: {copy_style.HASHTAG_GUIDANCE}\n"
+        f"- thumb_text: {copy_style.THUMB_TEXT_GUIDANCE}\n"
+        f"- broll_queries: 4 short ENGLISH search terms that literally depict THIS script's "
+        f"subject (specific, not generic). Avoid bare words like 'money'/'city'; name the "
+        f"country/context (for a U.S. topic use American imagery, e.g. 'US dollar bills', "
+        f"'american supermarket aisle'). Modern, cinematic.\n"
         f"{SCRIPT_RULES.get(lang, '')} "
-        'Return JSON {"title":"...","description":"...","hashtags":[...],"broll_queries":[...]} only.'
+        'Return JSON {"title":"...","description":"...","hashtags":[...],"thumb_text":"...","broll_queries":[...]} only.'
         "\n\nScript:\n" + narration[:1200]
     )
     out = _ollama_generate(prompt, _LISTING_SCHEMA, 0.5, model=model)
@@ -405,16 +620,66 @@ def translate_lines(lines: list[str], target_lang: str) -> list[str]:
     return got if len(got) == len(lines) else (got or lines)
 
 
-def build_script(text: str, title: str, broll: list[str], lang: str) -> dict:
+_MD_MARKS = re.compile(r"\*\*|__|~~|`")
+
+
+def _clean_script_markup(text: str) -> str:
+    """Strip markdown emphasis and bracketed stage directions from a pasted script so the
+    voiceover and captions contain ONLY the spoken words.
+
+    Pasted scripts commonly include section labels and timecodes like ``**[0:00–0:08 | Hook]**``
+    or ``[Ending]`` and markdown ``**bold**`` / ``# headings`` — none of which should be read
+    aloud. Whole-line brackets are dropped; real narration (even when bold) is kept verbatim.
+    """
+    out: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        # Drop a leading markdown heading marker, list bullet, or blockquote.
+        line = re.sub(r"^\s*(#+\s*|[-*+]\s+|>\s*)", "", line)
+        # Remove bold/italic/code/strikethrough markers anywhere.
+        line = _MD_MARKS.sub("", line).replace("*", "").strip()
+        # A line that is entirely a bracketed direction (timecode / [Hook] / …) is not spoken.
+        if line.startswith("[") and line.endswith("]"):
+            continue
+        # Remove any inline bracketed timecodes/labels that remain, then keep the words.
+        line = re.sub(r"\[[^\]]*\]", "", line).strip()
+        if line:
+            out.append(line)
+    return "\n".join(out)
+
+
+def build_script(
+    text: str, title: str, broll: list[str], lang: str,
+    cap_words: int | None = None,
+) -> dict:
     """Turn a user-supplied script into a video. The script is used verbatim when it is already in
     the selected language; otherwise it is translated into that language first (so a Hindi voice
     never has to read English text). B-roll keywords are derived if the caller gave none."""
     emit({"type": "progress", "stage": "script", "label": "Preparing your script", "pct": 8})
+    text = _clean_script_markup(text)  # strip stage directions/markdown before voicing/captioning
+    # Author's own line breaks are the trim unit. Capping AFTER the sentence split would treat
+    # "Which item would you miss most? Comment below." as two lines and keep only the useless
+    # "Comment below.", throwing away the question that drives the comments.
+    blocks = [b.strip() for b in re.split(r"[\r\n]+", text) if b.strip()]
+    if not blocks:
+        fail("The provided script is empty.")
+
+    # Verbatim scripts used to bypass the length cap entirely, which is why hand-written and
+    # externally-supplied scripts kept shipping at 21-24s long after the pipeline was retuned to
+    # 14-18s. Trim here too, always keeping the last block (the comment-question). Pass
+    # cap_words=None (CLI: --full-length) to keep a script exactly as written.
+    if cap_words:
+        capped = _cap_body_words(blocks, budget=cap_words)
+        if capped != blocks:
+            emit({"type": "log", "message":
+                  f"Trimmed the supplied script from {len(blocks)} to {len(capped)} lines "
+                  f"(~{cap_words}-word budget). Use --full-length to keep it verbatim."})
+            blocks = capped
+
     lines: list[str] = []
-    for block in re.split(r"[\r\n]+", text):
-        block = block.strip()
-        if not block:
-            continue
+    for block in blocks:
         lines.extend(p.strip() for p in re.split(r"(?<=[.!?।])\s+", block) if p.strip())
     if not lines:
         fail("The provided script is empty.")
@@ -441,15 +706,20 @@ def build_script(text: str, title: str, broll: list[str], lang: str) -> dict:
     data["title"] = (title or str(meta.get("title") or "").strip() or lines[0]).strip()[:80]
     data["description"] = str(meta.get("description") or "").strip() or data["title"]
     data["hashtags"] = [str(t) for t in (meta.get("hashtags") or [])]
+    data["thumb_text"] = str(meta.get("thumb_text") or "").strip() or copy_style.thumb_text_from_title(
+        data["title"]
+    )
     if lang in SCRIPT_RULES:
         data["title"] = _sanitize_native(data["title"], lang)
         data["description"] = _sanitize_native(data["description"], lang)
+        data["thumb_text"] = _sanitize_native(data["thumb_text"], lang)
 
     queries = [q for q in broll if q and _is_english_query(q)]
     if not queries:
         queries = [str(q).strip() for q in (meta.get("broll_queries") or [])
                    if _is_english_query(str(q).strip())]
-    data["broll_queries"] = queries  # may be empty -> fetch_broll uses English defaults
+    # Qualify country-ambiguous terms (e.g. "money") so the b-roll matches the script's context.
+    data["broll_queries"] = _specify_broll_queries(queries, lang)  # empty -> English defaults
 
     emit(
         {
@@ -607,6 +877,36 @@ def _is_english_query(q: str) -> bool:
     return has_latin and not has_nonlatin
 
 
+# Country-ambiguous stock terms: a bare "money"/"cash" query makes Pexels return whatever
+# currency it has (a U.S. inflation script pulled Philippine pesos). Qualify these for
+# English/U.S. content so the footage matches the script's context.
+_MONEY_TERM = re.compile(r"\b(money|cash|currency|bank ?notes?|dollar bills?|dollars?|coins?)\b", re.I)
+_COUNTRY_ADJ = re.compile(
+    r"\b(american|america|u\.?s\.?a?|british|uk|indian|european|euro|japanese|chinese|"
+    r"canadian|australian|mexican|philippine|filipino|russian|korean|german|french)\b",
+    re.I,
+)
+
+
+def _specify_broll_queries(queries: list[str], lang: str = "en") -> list[str]:
+    """Disambiguate country-sensitive stock queries so Pexels returns on-context footage.
+
+    For English content (the default U.S. niche), qualify bare currency terms with "american"
+    when no country is named — preventing e.g. "money" from returning foreign banknotes. Queries
+    that already name a country, and non-money queries, pass through unchanged. Non-English
+    content is left alone (its imagery shouldn't be forced to American currency)."""
+    if lang != "en":
+        return list(queries)
+    out: list[str] = []
+    for q in queries:
+        s = (q or "").strip()
+        if s and _MONEY_TERM.search(s) and not _COUNTRY_ADJ.search(s):
+            s = f"american {s}"
+        if s:
+            out.append(s)
+    return out
+
+
 def _pexels_get(path_qs: str) -> dict:
     req = urllib.request.Request(
         "https://api.pexels.com/" + path_qs,
@@ -634,15 +934,17 @@ def _valid_clip(path: Path) -> bool:
     return r.returncode == 0 and "video" in r.stdout
 
 
-def _broll_video(q: str, per: float, dest: Path) -> bool:
+def _broll_video(q: str, per: float, dest: Path, used: set[str] | None = None) -> bool:
     # Larger HD pool, portrait-first: more choice + crisper footage = a more modern look.
-    data = _pexels_get("videos/search?per_page=8&orientation=portrait&size=large&query=" + urllib.parse.quote(q))
+    data = _pexels_get("videos/search?per_page=15&orientation=portrait&size=large&query=" + urllib.parse.quote(q))
     # Prefer genuinely vertical clips (tall source crops cleaner to 9:16 than a landscape pan).
     vids = sorted(
         data.get("videos") or [],
         key=lambda v: (v.get("height", 0) < v.get("width", 1)),  # portrait clips first
     )
     for vid in vids:
+        if used is not None and str(vid.get("id")) in used:
+            continue  # already used this source in another segment — keep variety
         mp4s = [vf for vf in vid.get("video_files", []) if vf.get("file_type") == "video/mp4" and vf.get("height")]
         mp4s.sort(key=lambda vf: vf["height"])
         # Smallest file that is still full-HD-tall — sharp at 1080x1920 without a huge download.
@@ -663,14 +965,18 @@ def _broll_video(q: str, per: float, dest: Path) -> bool:
         )
         raw.unlink(missing_ok=True)
         if proc.returncode == 0 and _valid_clip(dest):
+            if used is not None:
+                used.add(str(vid.get("id")))
             return True
         dest.unlink(missing_ok=True)  # drop a corrupt/partial encode
     return False
 
 
-def _broll_photo(q: str, per: float, dest: Path) -> bool:
-    data = _pexels_get("v1/search?per_page=8&orientation=portrait&query=" + urllib.parse.quote(q))
+def _broll_photo(q: str, per: float, dest: Path, used: set[str] | None = None) -> bool:
+    data = _pexels_get("v1/search?per_page=15&orientation=portrait&query=" + urllib.parse.quote(q))
     for photo in data.get("photos") or []:
+        if used is not None and str(photo.get("id")) in used:
+            continue  # already used this source in another segment — keep variety
         src = photo.get("src", {})
         # High-res source first so the slow zoom stays crisp (portrait is only 800x1200).
         link = src.get("large2x") or src.get("original") or src.get("portrait")
@@ -696,9 +1002,16 @@ def _broll_photo(q: str, per: float, dest: Path) -> bool:
         )
         raw.unlink(missing_ok=True)
         if proc.returncode == 0 and _valid_clip(dest):
+            if used is not None:
+                used.add(str(photo.get("id")))
             return True
         dest.unlink(missing_ok=True)  # drop a corrupt/partial encode
     return False
+
+
+# Cap on distinct clips fetched per video — enough for variety on a 30-60s Short without an
+# unbounded number of Pexels downloads.
+_MAX_BROLL_CLIPS = 24
 
 
 def fetch_broll(queries: list[str], dur: float, outdir: Path) -> Path | None:
@@ -707,18 +1020,25 @@ def fetch_broll(queries: list[str], dur: float, outdir: Path) -> Path | None:
     queries = [q.strip() for q in queries if q and _is_english_query(q.strip())][:5] or [
         "business technology office", "city skyline night", "data center servers",
     ]
-    per = max(3.0, dur / len(queries))
+    # Consistent fast pacing: each visual holds ~CUT_SECONDS, then cuts. Fetch a DISTINCT clip for
+    # every segment (no repeated footage) — video preferred, stills only as a fallback.
+    per = min(brand.CUT_SECONDS, dur)
+    nseg = min(_MAX_BROLL_CLIPS, max(len(queries), math.ceil(dur / per)))
+    used_sources: set[str] = set()
     prepared: list[Path] = []
-    for i, q in enumerate(queries):
+    attempts = 0
+    while len(prepared) < nseg and attempts < nseg * 3:
+        i = len(prepared)
+        q = queries[attempts % len(queries)]  # rotate queries so variety spans all topics
+        attempts += 1
         dest = outdir / f"bclip_{i}.mp4"
-        want_video = i % 3 != 2  # ~2 of every 3 clips are motion video (more modern than stills)
         ok = False
         for variant in _q_variants(q, i):  # pretty query first, plain query as fallback
             try:
-                if want_video:
-                    ok = _broll_video(variant, per, dest) or _broll_photo(variant, per, dest)
-                else:
-                    ok = _broll_photo(variant, per, dest) or _broll_video(variant, per, dest)
+                # Always prefer video; a still is only a fallback when no fresh video is found.
+                ok = _broll_video(variant, per, dest, used_sources) or _broll_photo(
+                    variant, per, dest, used_sources
+                )
             except Exception as exc:  # noqa: BLE001
                 emit({"type": "log", "message": f"B-roll '{variant}' skipped: {exc}"})
             if ok and _valid_clip(dest):
@@ -730,15 +1050,16 @@ def fetch_broll(queries: list[str], dur: float, outdir: Path) -> Path | None:
     if not prepared:
         emit({"type": "log", "message": "No usable B-roll fetched — using gradient background."})
         return None
+    emit({"type": "log", "message": f"Fetched {len(prepared)} distinct B-roll clips."})
 
-    # Loop the prepared clips until they cover the full narration; concat (re-encoded for safety).
+    # Lay the distinct clips end to end. If they don't fully cover the narration (rare — e.g. Pexels
+    # ran dry), cycle the ones we have as a last resort rather than fail.
     seq, total = [], 0.0
+    idx = 0
     while total < dur:
-        for p in prepared:
-            seq.append(p)
-            total += per
-            if total >= dur:
-                break
+        seq.append(prepared[idx % len(prepared)])
+        total += per
+        idx += 1
     listfile = outdir / "broll_list.txt"
     listfile.write_text("".join(f"file '{p.name}'\n" for p in seq), encoding="utf-8")
     bg = outdir / "bg.mp4"
@@ -773,6 +1094,17 @@ def compose(bg: Path, wav: Path, title: str, lines, dur: float, outdir: Path, la
     emit({"type": "progress", "stage": "render", "label": "Composing the short", "pct": 78})
     # Captions burned at the BOTTOM of the screen (single placement, synced to the voiceover).
     overlays = list(cap.build_caption_overlays(lines, outdir, "short", lang, pos="bottom"))
+    # Subscribe ask goes near the TOP and EARLY (see brand.SUBSCRIBE_CUE_*): it must land inside
+    # the ~5s the average viewer actually stays. Appended last so it draws over the background but
+    # in its own time window; it never collides with the bottom captions.
+    cue = cap.build_subscribe_cue(outdir, "short", dur, lang)
+    if cue is not None:
+        overlays.append(cue)
+    # Always-on channel mark (see brand.SERIES_BADGE_*): the format-recognition signal that makes
+    # a returning viewer know this is the same channel before the voiceover starts.
+    badge = cap.build_series_badge(outdir, "short", dur, lang)
+    if badge is not None:
+        overlays.append(badge)
 
     out = outdir / "short.mp4"
     cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", bg.name, "-i", wav.name]
@@ -809,12 +1141,24 @@ def compose(bg: Path, wav: Path, title: str, lines, dur: float, outdir: Path, la
 def main() -> None:
     ap = argparse.ArgumentParser(description="Generate an original faceless Short from a topic.")
     ap.add_argument("--topic", default="", help="exact topic; if omitted, one is auto-picked for --niche")
-    ap.add_argument("--niche", default="Business/SaaS/AI")
+    ap.add_argument("--niche", default="",
+                    help=f"narrow the topic WITHIN the channel niche ({brand.CHANNEL_NICHE}); "
+                         "empty means the whole niche")
+    ap.add_argument("--trending", action="store_true",
+                    help="auto-source a trending U.S. topic from Google Trends/News (ignored if --topic given)")
     ap.add_argument("--lang", default="en", choices=["en", "hi", "ar"], help="voiceover/script/caption language")
     ap.add_argument("--script", default="", help="use this exact script verbatim (skips LLM scripting)")
     ap.add_argument("--script-file", default="", help="read the verbatim script from this file")
     ap.add_argument("--title", default="", help="optional title when using --script (else first line)")
+    ap.add_argument("--full-length", action="store_true",
+                    help="with --script: keep the supplied script exactly, skipping the word budget")
     ap.add_argument("--broll", default="", help="optional comma-separated English b-roll keywords")
+    ap.add_argument("--preset", default="", choices=["", "trending"],
+                    help="'trending' adds the optional branded intro/outro to the script")
+    ap.add_argument("--hook", default="",
+                    help="custom opening hook line (Create/Trending); becomes the first spoken line")
+    ap.add_argument("--research", action="store_true",
+                    help="ground the script in current Google News headlines about the topic (accuracy)")
     ap.add_argument("--out", default="output")
     ap.add_argument("--source", default="cli", choices=["cli", "web"])
     args = ap.parse_args()
@@ -838,12 +1182,57 @@ def main() -> None:
     try:
         if script_text:
             broll = [q.strip() for q in args.broll.split(",") if q.strip()]
-            script = build_script(script_text, args.title, broll, args.lang)
+            script = build_script(
+                script_text, args.title, broll, args.lang,
+                cap_words=None if args.full_length else SCRIPT_WORD_BUDGET,
+            )
             topic = script["title"]
         else:
             if not args.topic.strip():
-                topic = pick_topic(args.niche)
-            script = write_script(topic, args.lang)
+                if args.trending:
+                    import trending
+
+                    emit({"type": "progress", "stage": "script",
+                          "label": "Finding a trending U.S. topic", "pct": 3})
+                    # Pass the niche straight through: trending.py always constrains to the
+                    # channel's vertical, and --niche narrows further WITHIN it. Blanking it here
+                    # was what let general US news in and kept the channel unclassifiable.
+                    topic = trending.pick_trending_topic(args.niche, args.lang)
+                    emit({"type": "progress", "stage": "script",
+                          "label": f"Topic: {topic}", "pct": 6})
+                else:
+                    topic = pick_topic(args.niche or brand.CHANNEL_NICHE)
+            # No spoken branded intro — the hook opens the video (Shorts retention). Trending only
+            # appends the branded follow line as the outro, after the comment-question ending.
+            intro = ""
+            outro = TRENDING_OUTRO if args.preset == "trending" else ""
+            # Ground the script in real, current news headlines about the topic (accuracy).
+            # ALWAYS on for --trending: the hook asks for a concrete opening fact, and an
+            # ungrounded model will invent the figure rather than omit it. The topic came from
+            # the news feeds anyway, so grounding it in those headlines costs one extra request.
+            facts = ""
+            if args.research or args.trending:
+                import trending
+
+                emit({"type": "progress", "stage": "script",
+                      "label": "Researching current news", "pct": 7})
+                headlines = trending.fetch_news_for(topic)
+                # Thin or off-topic "research" is worse than none: the rental-car topic returned
+                # three headlines about the Fed, credit cards and NY insurance, and the model
+                # answered with an invented Avis fee. Below the bar we render ungrounded, which
+                # leaves the fact gate to force a hook with no specifics in it.
+                if fact_gate.enough_grounding(headlines, topic):
+                    facts = _facts_block(headlines)
+                    emit({"type": "log", "message":
+                          f"Grounded the script in {len(headlines)} current news headlines."})
+                else:
+                    emit({"type": "log", "message":
+                          f"Only {len(headlines)} usable headlines for this topic — too thin to "
+                          "ground specifics. Writing without figures or brand names."})
+            script = write_script(
+                topic, args.lang, intro=intro, outro=outro, hook=args.hook,
+                facts=facts, broll=args.broll
+            )
         _RECORDER.set_video(topic, None)
 
         # Persist the exact spoken/caption text so the script (e.g. Hindi grammar) is reviewable.
@@ -869,6 +1258,8 @@ def main() -> None:
         lines = caption_lines(script["script_lines"], dur)
         bg = make_background(dur, script.get("broll_queries") or [], outdir)
         short = compose(bg, wav, script["title"], lines, dur, outdir, args.lang)
+        # Brand-consistent audio: ducked music bed + intro sting (no-op unless you add assets).
+        short = audio_branding.apply(short, outdir)
 
         tags = finalize_hashtags([str(t) for t in (script.get("hashtags") or [])])
         # Ready-to-post caption file (title, optional description, hashtags).
@@ -878,6 +1269,17 @@ def main() -> None:
             parts.append(desc)
         parts.append(" ".join(tags))
         (outdir / "caption.txt").write_text("\n\n".join(parts) + "\n", encoding="utf-8")
+        # Creator-style branded cover from a frame of the finished short + the bold hook text.
+        # Generated as a DOWNLOADABLE thumbnail (thumb.jpg) only — no longer baked into the
+        # video's opening frame (the poster intro was removed at the user's request).
+        thumb_url = None
+        # Base the cover on the caption-free background so burned-in captions don't ghost through.
+        thumb = thumbnail.build(
+            bg, script.get("thumb_text") or "", outdir / "thumb.jpg", args.lang,
+            at=min(1.2, dur * 0.3),
+        )
+        if thumb:
+            thumb_url = f"/api/clips/{outdir.name}/{thumb.name}"
         emit(
             {
                 "type": "clip",
@@ -886,6 +1288,7 @@ def main() -> None:
                 "description": desc,
                 "file": short.name,
                 "url": f"/api/clips/{outdir.name}/{short.name}",
+                "thumbnail": thumb_url,
                 "duration": round(dur, 1),
                 "hashtags": tags,
             }

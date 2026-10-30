@@ -127,11 +127,14 @@ From the headlines and searches below, choose the {n} BEST in-scope topics that 
 - suitable for a short, engaging, INFORMATIVE video (an explainer, tip, or "what this costs you"),
 - NOT graphic, tragic, or violent.
 
-STRONGLY PREFER a topic built around a SPECIFIC THING a viewer could picture — a named product,
-menu item, toy, package, store, or price tag — over a topic about an abstract trend. On this
-channel "a McDonald's Happy Meal collaboration" drew 1,249 views while "shrinkflation" drew 51 and
-"rent versus owning" drew 36, from the same audience in the same week. If a headline is about an
-abstract trend, reframe it around the concrete item inside it, or pick a different headline.
+EVERY topic MUST name a real consumer BRAND or STORE — McDonald's, Burger King, Costco, Trader
+Joe's, Aldi, Starbucks, Taco Bell, Wendy's, Kroger, Toblerone, Little Debbie, and so on. This is
+not a preference, it is a requirement: topics that name a brand consistently out-draw brand-free
+ones ("shrinkflation", "rent versus owning", "beef prices") for the same audience in the same weeks.
+A topic without a brand name in it is not a usable topic. If a headline is about an abstract trend,
+find the brand inside it and build the topic on that instead, or pick a different headline.
+Prefer a SPECIFIC THING the viewer could picture — a menu item, a package, a toy, a price tag —
+over a general statement about the brand.
 
 Rewrite each as a clear, specific topic phrase (max 12 words) — a topic, NOT a headline
 (e.g. headline "Costco raises membership fee to 70 dollars" -> topic "What Costco's higher

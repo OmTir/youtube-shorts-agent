@@ -15,9 +15,17 @@ export async function GET(req: Request): Promise<Response> {
       ? "script"
       : modeParam === "animated"
       ? "animated"
+      : modeParam === "trending"
+      ? "trending"
+      : modeParam === "full"
+      ? "full"
       : "clip";
   const url = searchParams.get("url");
   const topic = searchParams.get("topic")?.trim() ?? "";
+  const niche = searchParams.get("niche")?.trim() ?? "";
+  const preset = searchParams.get("preset") === "trending" ? "trending" : "";
+  const hook = (searchParams.get("hook") ?? "").trim().slice(0, 200);
+  const research = searchParams.get("research") === "1";
   const scriptText = searchParams.get("script")?.trim() ?? "";
   const transcriptText = searchParams.get("transcriptText")?.trim() ?? "";
   const title = searchParams.get("title")?.trim() ?? "";
@@ -26,6 +34,14 @@ export async function GET(req: Request): Promise<Response> {
   const lang = ["en", "hi", "ar"].includes(langParam) ? langParam : "en";
   const maxClips = parseInt(searchParams.get("maxClips") ?? "5", 10) || 5;
   const wantTranscript = searchParams.get("transcript") !== "0";
+
+  // --- Full video (16:9 long-form built around an uploaded audio track) ---
+  const lyrics = searchParams.get("lyrics")?.trim() ?? "";
+  const audioPath = searchParams.get("audioPath")?.trim() ?? "";
+  const theme = searchParams.get("theme")?.trim() ?? "";
+  const hashtags = searchParams.get("hashtags")?.trim() ?? "";
+  const lead = Math.max(0, parseFloat(searchParams.get("lead") ?? "0") || 0);
+  const linesPerCard = Math.min(4, Math.max(1, parseInt(searchParams.get("linesPerCard") ?? "2", 10) || 2));
 
   if (mode === "clip" && !url) {
     return new Response("Missing 'url' query parameter", { status: 400 });
@@ -41,19 +57,82 @@ export async function GET(req: Request): Promise<Response> {
   }
 
   const repoRoot = path.resolve(process.cwd(), "..");
+
+  if (mode === "full") {
+    if (lyrics.length < 10) {
+      return new Response("Missing or too-short 'lyrics' query parameter", { status: 400 });
+    }
+    // Only ever run against a file this app put in input/uploads/ — the path arrives from the
+    // client, so it must not be able to point the pipeline at an arbitrary file on disk.
+    const uploads = path.join(repoRoot, "input", "uploads");
+    const resolved = path.resolve(audioPath);
+    if (!audioPath || !resolved.startsWith(uploads + path.sep)) {
+      return new Response("Invalid 'audioPath' — upload the track via /api/audio first", {
+        status: 400,
+      });
+    }
+  }
   const python = path.join(repoRoot, "venv", "bin", "python");
   const pyFile =
     mode === "clip"
       ? "pipeline_web.py"
       : mode === "animated"
       ? "make_animated.py"
+      : mode === "full"
+      ? "make_fullvideo.py"
       : "make_short.py";
   const script = path.join(repoRoot, pyFile);
   const scriptArgs =
-    mode === "animated"
+    mode === "full"
+      ? [
+          script,
+          "--lyrics-text",
+          lyrics,
+          "--audio",
+          path.resolve(audioPath),
+          "--lang",
+          lang,
+          ...(title ? ["--title", title] : []),
+          ...(theme ? ["--theme", theme] : []),
+          ...(hashtags ? ["--hashtags", hashtags] : []),
+          "--lead",
+          String(lead),
+          "--lines-per-card",
+          String(linesPerCard),
+          "--out",
+          "output",
+          "--source",
+          "web",
+        ]
+      : mode === "animated"
       ? [script, "--text", transcriptText, "--lang", lang, "--out", "output", "--source", "web"]
+      : mode === "trending"
+      ? [
+          script,
+          "--trending",
+          "--lang",
+          lang,
+          ...(niche ? ["--niche", niche] : []),
+          "--out",
+          "output",
+          "--source",
+          "web",
+        ]
       : mode === "create"
-      ? [script, "--topic", topic, "--lang", lang, "--out", "output", "--source", "web"]
+      ? [
+          script,
+          "--topic",
+          topic,
+          "--lang",
+          lang,
+          ...(preset ? ["--preset", preset] : []),
+          ...(hook ? ["--hook", hook] : []),
+          ...(research ? ["--research"] : []),
+          "--out",
+          "output",
+          "--source",
+          "web",
+        ]
       : mode === "script"
       ? [
           script,

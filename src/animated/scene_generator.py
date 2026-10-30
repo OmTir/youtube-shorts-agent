@@ -57,7 +57,8 @@ Transcript:
 
 
 def _read_transcript(transcript: str | Path) -> str:
-    """Accept a path or raw text; return cleaned transcript text."""
+    """Accept a path or raw text; return cleaned transcript text (markdown + stage
+    directions stripped, so labels like ``[0:00 | Hook]`` are never voiced/captioned)."""
     text = ""
     if isinstance(transcript, Path):
         text = transcript.read_text(encoding="utf-8")
@@ -67,6 +68,12 @@ def _read_transcript(transcript: str | Path) -> str:
             text = p.read_text(encoding="utf-8")
         else:
             text = transcript
+    try:
+        import make_short
+
+        text = make_short._clean_script_markup(text)
+    except Exception:  # noqa: BLE001 — cleaning is best-effort; never block on it
+        pass
     return re.sub(r"[ \t]+", " ", text).strip()
 
 

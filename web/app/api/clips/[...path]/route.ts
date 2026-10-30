@@ -24,9 +24,16 @@ export async function GET(
     if (!info.isFile()) return new Response("Not found", { status: 404 });
     const data = await readFile(target);
     const isDownload = new URL(req.url).searchParams.get("download") !== null;
+    const ext = path.extname(target).toLowerCase();
+    const contentType =
+      ext === ".jpg" || ext === ".jpeg"
+        ? "image/jpeg"
+        : ext === ".png"
+        ? "image/png"
+        : "video/mp4";
     return new Response(data, {
       headers: {
-        "Content-Type": "video/mp4",
+        "Content-Type": contentType,
         "Content-Length": String(info.size),
         "Accept-Ranges": "bytes",
         "Cache-Control": "no-store",

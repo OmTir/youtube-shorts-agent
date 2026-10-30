@@ -14,7 +14,8 @@ Emitted JSON line types (one per line, flushed):
     {"type":"job","id":"job-xxxxxxxx"}
     {"type":"progress","stage":"download|transcribe|highlights|render","label":str,"pct":float}
     {"type":"log","message":str}
-    {"type":"clip","index":int,"title":str,"file":str,"url":str,"duration":float}
+    {"type":"clip","index":int,"title":str,"description":str,"file":str,"url":str,
+     "thumbnail":str|null,"duration":float,"hashtags":[str]}
     {"type":"done","count":int}
     {"type":"error","message":str}
 """
@@ -34,7 +35,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NoReturn
 
+import copy_style
 import pipeline_db
+import thumbnail
 
 _RECORDER: "pipeline_db.Recorder | None" = None
 
@@ -117,6 +120,8 @@ class Highlight:
     hashtags: list[
         str
     ]  # content tags from the model (trending tags merged in at emit time)
+    description: str = ""   # keyword-rich, search-friendly summary for the YouTube description
+    thumb_text: str = ""    # 2-4 word ALL-CAPS hook rendered on the thumbnail
 
 
 def srt_time(t: float) -> str:
@@ -249,16 +254,22 @@ short vertical clips — strong hooks, complete thoughts, ideally 20-60 seconds 
 
 For EACH clip provide:
 - start, end: times (seconds) taken from the transcript; end greater than start; do not overlap clips.
-- title: a SHORT, catchy, scroll-stopping English title (max ~8 words). No quotes.
-- hashtags: 6-8 relevant lowercase hashtags WITHOUT the '#', specific to THIS clip's topic/content
-  (e.g. "comedy", "cricket", "motivation"). No spaces inside a hashtag.
+- title: {title_guidance}
+- description: {description_guidance}
+- hashtags: {hashtag_guidance}
+- thumb_text: {thumb_text_guidance}
 
 Return JSON only, matching this shape:
-{{"clips": [{{"start": <number>, "end": <number>, "title": "<title>", "hashtags": ["tag1","tag2"]}}]}}
+{{"clips": [{{"start": <number>, "end": <number>, "title": "<title>", "description": "<description>", \
+"hashtags": ["tag1","tag2"], "thumb_text": "<hook>"}}]}}
 
 Transcript:
 {transcript}
-"""
+""".replace("{title_guidance}", copy_style.TITLE_GUIDANCE).replace(
+    "{description_guidance}", copy_style.DESCRIPTION_GUIDANCE
+).replace("{hashtag_guidance}", copy_style.HASHTAG_GUIDANCE).replace(
+    "{thumb_text_guidance}", copy_style.THUMB_TEXT_GUIDANCE
+)
 
 CLIPS_SCHEMA = {
     "type": "object",
@@ -271,7 +282,9 @@ CLIPS_SCHEMA = {
                     "start": {"type": "number"},
                     "end": {"type": "number"},
                     "title": {"type": "string"},
+                    "description": {"type": "string"},
                     "hashtags": {"type": "array", "items": {"type": "string"}},
+                    "thumb_text": {"type": "string"},
                 },
                 "required": ["start", "end", "title", "hashtags"],
             },
@@ -280,16 +293,11 @@ CLIPS_SCHEMA = {
     "required": ["clips"],
 }
 
-# Broadly-trending evergreen Shorts hashtags merged into every clip (no live trends API locally).
+# A couple of evergreen, searchable Shorts tags appended to the model's content tags. Kept small on
+# purpose — a few relevant hashtags outperform a spammy pile (and YouTube ignores excess ones).
 TRENDING_HASHTAGS = [
-    "shorts",
-    "youtubeshorts",
-    "viral",
-    "trending",
-    "fyp",
-    "foryou",
-    "reels",
-    "viralshorts",
+    "Shorts",
+    "YouTubeShorts",
 ]
 
 
@@ -309,8 +317,12 @@ def normalize_hashtags(tags: list[str]) -> list[str]:
     return out
 
 
-def finalize_hashtags(content_tags: list[str], limit: int = 12) -> list[str]:
-    """Content tags first, then trending tags, normalized and deduped."""
+def finalize_hashtags(content_tags: list[str], limit: int = 6) -> list[str]:
+    """Content tags first, then a couple of evergreen tags, normalized and deduped.
+
+    Capped low (6) on purpose: a few relevant, searchable hashtags read as intentional and rank
+    better than an overused pile.
+    """
     return normalize_hashtags([*content_tags, *TRENDING_HASHTAGS])[:limit]
 
 
@@ -364,8 +376,10 @@ def parse_json_clips(text: str) -> list[Highlight]:
         title = (str(it.get("title", "Clip")).strip()[:80]) or "Clip"
         raw_tags = it.get("hashtags") or []
         tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
+        description = str(it.get("description") or "").strip()
+        thumb_text = str(it.get("thumb_text") or "").strip() or copy_style.thumb_text_from_title(title)
         if end > start:
-            clips.append(Highlight(start, end, title, tags))
+            clips.append(Highlight(start, end, title, tags, description, thumb_text))
     return clips
 
 
@@ -712,14 +726,26 @@ def render(
             continue
 
         made += 1
+        # Creator-style branded cover: a frame from the middle of THIS clip + a bold hook, baked
+        # in as the opening frame so it becomes the thumbnail without channel verification.
+        thumb_url = None
+        clip_dur = end - start
+        thumb_text = h.thumb_text or copy_style.thumb_text_from_title(title)
+        thumb = thumbnail.build(source, thumb_text, outdir / f"thumb-{i}.jpg", at=(start + end) / 2)
+        if thumb:
+            thumbnail.prepend_poster(out, thumb, outdir)
+            clip_dur = probe_duration(out) or clip_dur
+            thumb_url = f"/api/clips/{outdir.name}/{thumb.name}"
         emit(
             {
                 "type": "clip",
                 "index": i,
                 "title": title,
+                "description": h.description,
                 "file": out.name,
                 "url": f"/api/clips/{outdir.name}/{out.name}",
-                "duration": round(end - start, 1),
+                "thumbnail": thumb_url,
+                "duration": round(clip_dur, 1),
                 "hashtags": finalize_hashtags(h.hashtags),
             }
         )

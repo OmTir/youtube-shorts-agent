@@ -26,7 +26,10 @@ REPO = Path(__file__).resolve().parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+import audio_branding  # noqa: E402
+import copy_style  # noqa: E402
 import make_short  # noqa: E402  (proven TTS / listing / ffprobe helpers)
+import thumbnail  # noqa: E402
 
 from src.animated import (  # noqa: E402
     animation_engine,
@@ -54,7 +57,8 @@ def _listing(narration: str, lang: str, fallback_title: str) -> dict:
     hashtags = make_short.finalize_hashtags(
         [str(t) for t in (meta.get("hashtags") or [])]
     )
-    return {"title": title, "description": desc, "hashtags": hashtags}
+    thumb_text = str(meta.get("thumb_text") or "").strip() or copy_style.thumb_text_from_title(title)
+    return {"title": title, "description": desc, "hashtags": hashtags, "thumb_text": thumb_text}
 
 
 def run(text: str, lang: str, out_root: Path, fps: int) -> None:
@@ -117,6 +121,8 @@ def run(text: str, lang: str, out_root: Path, fps: int) -> None:
     ):  # no music applied — promote the voice-only cut to final_video.mp4
         shutil.copyfile(merged, final_path)
         final = final_path
+    # Brand-consistent intro sting (music bed is already handled by music_engine above).
+    final = audio_branding.apply(final, outdir, music=False)
 
     # Listing + ready-to-post caption file.
     narration = " ".join(sc.narration for sc in scenes)
@@ -128,6 +134,17 @@ def run(text: str, lang: str, out_root: Path, fps: int) -> None:
     (outdir / "caption.txt").write_text("\n\n".join(parts) + "\n", encoding="utf-8")
 
     total = make_short.audio_duration(final)
+    # Creator-style branded cover from the first scene image (a generated subject), else a video
+    # frame — generated as a DOWNLOADABLE thumbnail only (the baked-in poster intro was removed
+    # at the user's request), so the short no longer starts with the cover image.
+    scene_png = outdir / "images" / f"scene_{scenes[0].scene_id:03d}.png"
+    thumb_base = scene_png if scene_png.exists() else final
+    thumb_url = None
+    thumb = thumbnail.build(
+        thumb_base, meta["thumb_text"], outdir / "thumb.jpg", lang, at=min(1.2, total * 0.3)
+    )
+    if thumb:
+        thumb_url = f"/api/clips/{outdir.name}/{thumb.name}"
     emit(
         {
             "type": "clip",
@@ -136,6 +153,7 @@ def run(text: str, lang: str, out_root: Path, fps: int) -> None:
             "description": meta["description"],
             "file": final.name,
             "url": f"/api/clips/{outdir.name}/{final.name}",
+            "thumbnail": thumb_url,
             "duration": round(total, 1),
             "hashtags": meta["hashtags"],
         }

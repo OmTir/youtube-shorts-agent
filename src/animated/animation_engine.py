@@ -25,7 +25,7 @@ def _zoompan(animation: str, frames: int) -> str:
     """Build the zoompan sub-filter expression for a given animation over `frames` frames."""
     f = max(1, frames)
     denom = max(1, f - 1)
-    zmax = 1.15
+    zmax = config.MOTION_ZOOM  # shared brand pacing (snappier Ken Burns)
     rate = (zmax - 1.0) / f  # per-frame zoom step for Ken Burns
 
     if animation == "ken_burns_out":

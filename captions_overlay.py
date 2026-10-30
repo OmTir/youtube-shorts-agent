@@ -12,10 +12,13 @@ Public API:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, features
+
+import brand
 
 # raqm (HarfBuzz) lets Pillow shape complex scripts (Devanagari i-matra reordering, Arabic
 # joining + bidi) natively. If present we render text as-is; otherwise we fall back to manual
@@ -31,22 +34,9 @@ STROKE = 6
 BOTTOM_MARGIN = 230       # distance from frame bottom to caption block
 TOP_MARGIN = 260          # distance from frame top to caption block (pos="top")
 
-# Per-language fonts (Pillow renders Devanagari acceptably; Arabic is pre-shaped via reshaper+bidi).
-_FONTS = {
-    "en": [
-        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "/System/Library/Fonts/Helvetica.ttc",
-    ],
-    "hi": [
-        "/System/Library/Fonts/Supplemental/Devanagari Sangam MN.ttc",
-        "/System/Library/Fonts/Supplemental/DevanagariMT.ttc",
-    ],
-    "ar": [
-        "/System/Library/Fonts/Supplemental/Damascus.ttc",
-        "/System/Library/Fonts/Supplemental/Baghdad.ttc",
-    ],
-}
+# Fonts come from the shared brand kit so captions and thumbnails always match (Pillow renders
+# Devanagari acceptably; Arabic is pre-shaped via reshaper+bidi).
+_FONTS = brand.FONTS
 
 
 @dataclass
@@ -119,25 +109,127 @@ def _wrap(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> list[str]:
     return lines
 
 
-def _render_png(text: str, path: Path, lang: str = "en") -> int:
-    """Render `text` (word-wrapped, centered, white w/ black stroke) to a transparent PNG.
-    Returns the image height."""
-    font = _load_font(FONT_SIZE, lang)
-    text = _clean_for_lang(text, lang)
+# --- Money-word emphasis (English captions) ---------------------------------------------------
+# Colour the money/number words so the "wallet" value pops on screen at the 9-15s drop-off point.
+# Direction-aware: red when the line implies costs going UP, green when DOWN, else brand yellow.
+_MONEY_WORD = re.compile(
+    r"[$£€]|\d|%|\b(billion|trillion|million|thousand|thousands|percent|dollars?|cents?)\b", re.I
+)
+_UP_WORDS = re.compile(
+    r"\b(rise|rising|rose|soar\w*|surg\w*|jump\w*|hik\w*|spike[ds]?|spiking|climb\w*|higher|"
+    r"expensive|pricier|skyrocket\w*|increas\w*|costlier|surge)\b",
+    re.I,
+)
+_DOWN_WORDS = re.compile(
+    r"\b(drop\w*|fall\w*|fell|plung\w*|cut|cuts|cheaper|lower|slump\w*|save|saves|saving|savings|"
+    r"discount\w*|declin\w*|crash\w*)\b",
+    re.I,
+)
+_MONEY_RED = (255, 69, 58, 255)      # costs going up
+_MONEY_GREEN = (48, 209, 88, 255)    # savings / going down
+_MONEY_YELLOW = (255, 214, 10, 255)  # neutral emphasis (brand yellow)
+
+
+def _money_color(text: str) -> tuple[int, int, int, int]:
+    up, down = bool(_UP_WORDS.search(text)), bool(_DOWN_WORDS.search(text))
+    if up and not down:
+        return _MONEY_RED
+    if down and not up:
+        return _MONEY_GREEN
+    return _MONEY_YELLOW
+
+
+def _is_money_word(word: str) -> bool:
+    return bool(_MONEY_WORD.search(word))
+
+
+def _render_caption_colored(text: str, path: Path, frame_w: int, font_size: int) -> int:
+    """English caption render with money/number words drawn in an emphasis colour (word-level),
+    the rest white — all with the same black stroke. Word-wrapped + centered like the plain path."""
+    font = _load_font(font_size, "en")
     measure = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
-    lines = _wrap(measure, text, font, MAX_TEXT_W)
+    max_text_w = round(frame_w * MAX_TEXT_W / VIDEO_W)
+    highlight = _money_color(text)
+    space_w = measure.textlength(" ", font=font)
+
+    wlines: list[list[str]] = []
+    for para in text.split("\n"):
+        cur: list[str] = []
+        cur_w = 0.0
+        for word in para.split():
+            ww = measure.textlength(word, font=font)
+            trial = ww if not cur else cur_w + space_w + ww
+            if cur and trial > max_text_w:
+                wlines.append(cur)
+                cur, cur_w = [word], ww
+            else:
+                cur.append(word)
+                cur_w = trial
+        if cur:
+            wlines.append(cur)
+    if not wlines:
+        wlines = [[""]]
+
+    ascent, descent = font.getmetrics()
+    line_h = ascent + descent + LINE_SPACING
+    height = line_h * len(wlines) + 2 * STROKE
+    img = Image.new("RGBA", (frame_w, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    y = STROKE
+    for line in wlines:
+        widths = [measure.textlength(w, font=font) for w in line]
+        total = sum(widths) + space_w * max(0, len(line) - 1)
+        x = (frame_w - total) / 2
+        for word, ww in zip(line, widths):
+            fill = highlight if _is_money_word(word) else (255, 255, 255, 255)
+            draw.text((x, y), word, font=font, fill=fill, stroke_width=STROKE, stroke_fill=(0, 0, 0, 235))
+            x += ww + space_w
+        y += line_h
+    img.save(path)
+    return height
+
+
+def _render_png(
+    text: str,
+    path: Path,
+    lang: str = "en",
+    frame_w: int = VIDEO_W,
+    font_size: int = FONT_SIZE,
+) -> int:
+    """Render `text` (word-wrapped, centered, white w/ black stroke) to a transparent PNG.
+    Returns the image height.
+
+    `frame_w` is the width of the PNG (must match the video's width so the overlay can be
+    composited at x=0); the wrap width scales with it so 16:9 frames don't wrap too early.
+    """
+    text = _clean_for_lang(text, lang)
+    if lang == "en":
+        # English captions get money-word colour emphasis (word-level); other scripts keep the
+        # uniform white path so complex shaping (Devanagari/Arabic) is never broken.
+        return _render_caption_colored(text, path, frame_w, font_size)
+    font = _load_font(font_size, lang)
+    measure = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    max_text_w = round(frame_w * MAX_TEXT_W / VIDEO_W)
+    # Explicit newlines are hard breaks — a lyric couplet must keep its two lines apart
+    # instead of reflowing into one paragraph. Each is then word-wrapped to fit the frame.
+    lines: list[str] = []
+    for para in text.split("\n"):
+        para = para.strip()
+        if para:
+            lines.extend(_wrap(measure, para, font, max_text_w))
 
     ascent, descent = font.getmetrics()
     line_h = ascent + descent + LINE_SPACING
     height = line_h * len(lines) + 2 * STROKE
-    img = Image.new("RGBA", (VIDEO_W, height), (0, 0, 0, 0))
+    img = Image.new("RGBA", (frame_w, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
     y = STROKE
     for line in lines:
         shaped = _shape(line, lang)
         w = draw.textlength(shaped, font=font)
-        x = (VIDEO_W - w) / 2
+        x = (frame_w - w) / 2
         draw.text(
             (x, y),
             shaped,
@@ -155,8 +247,8 @@ HEADLINE_TOP = 120                      # px from the top of the 1080x1920 frame
 HEADLINE_MAX_LINES = 2
 HEADLINE_MAX_W = VIDEO_W - 90
 HEADLINE_SIZES = (78, 70, 62, 54, 46, 40)
-HEADLINE_WHITE = (255, 255, 255, 255)
-HEADLINE_COLORS = [(255, 214, 10, 255), (34, 211, 238, 255)]  # yellow, cyan accents
+HEADLINE_WHITE = brand.TEXT_WHITE
+HEADLINE_COLORS = brand.ACCENT_COLORS  # yellow, cyan accents (shared brand palette)
 HEADLINE_STOPWORDS = {
     "the", "a", "an", "of", "to", "in", "on", "for", "and", "or", "with", "most",
     "top", "best", "my", "your", "this", "that", "is", "are", "it", "vs", "at",
@@ -279,17 +371,109 @@ def build_headline_overlay(
     return Overlay(name=png.name, y=HEADLINE_TOP, start=0.0, end=duration)
 
 
+def _render_series_badge_png(text: str, path: Path, lang: str = "en") -> int:
+    """Render the small persistent channel mark: accent text on a translucent dark pill."""
+    font = _load_font(brand.SERIES_BADGE_SIZE, lang)
+    measure = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    shaped = _shape(_clean_for_lang(text, lang), lang)
+    text_w = measure.textlength(shaped, font=font)
+    ascent, descent = font.getmetrics()
+    pad_x, pad_y = 26, 12
+    chip_w = int(text_w) + 2 * pad_x
+    chip_h = ascent + descent + 2 * pad_y
+    img = Image.new("RGBA", (VIDEO_W, chip_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    x0 = (VIDEO_W - chip_w) // 2
+    draw.rounded_rectangle(
+        [x0, 0, x0 + chip_w, chip_h], radius=chip_h // 2, fill=(0, 0, 0, 140)
+    )
+    draw.text(((VIDEO_W - text_w) / 2, pad_y), shaped, font=font, fill=brand.ACCENT_COLORS[0])
+    img.save(path)
+    return chip_h
+
+
+def build_series_badge(
+    outdir: Path, prefix: str, duration: float, lang: str = "en"
+) -> Overlay | None:
+    """The always-on channel mark, for format recognition across videos.
+
+    Runs the WHOLE clip: its job is that a viewer who saw yesterday's Short recognises this one
+    instantly. Small and low-contrast on purpose — it must never compete with the hook, which owns
+    the first seconds. Returns None when disabled or the clip has no duration.
+    """
+    text = (brand.SERIES_BADGE_TEXT or "").strip()
+    if not text or duration <= 0:
+        return None
+    png = outdir / f"{prefix}-series.png"
+    _render_series_badge_png(text, png, lang)
+    return Overlay(name=png.name, y=max(0, brand.SERIES_BADGE_Y), start=0.0, end=duration)
+
+
+def _render_subscribe_png(text: str, path: Path, lang: str = "en") -> int:
+    """Render a compact red SUBSCRIBE chip, centred, on a transparent full-width strip."""
+    font = _load_font(52, lang)
+    measure = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    shaped = _shape(_clean_for_lang(text, lang), lang)
+    text_w = measure.textlength(shaped, font=font)
+    ascent, descent = font.getmetrics()
+    pad_x, pad_y = 44, 20
+    chip_w = int(text_w) + 2 * pad_x
+    chip_h = ascent + descent + 2 * pad_y
+    img = Image.new("RGBA", (VIDEO_W, chip_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    x0 = (VIDEO_W - chip_w) // 2
+    draw.rounded_rectangle(
+        [x0, 0, x0 + chip_w, chip_h], radius=chip_h // 2, fill=brand.SUBSCRIBE_RED
+    )
+    draw.text(
+        ((VIDEO_W - text_w) / 2, pad_y), shaped, font=font, fill=brand.TEXT_WHITE
+    )
+    img.save(path)
+    return chip_h
+
+
+def build_subscribe_cue(
+    outdir: Path, prefix: str, duration: float, lang: str = "en"
+) -> Overlay | None:
+    """A SUBSCRIBE chip shown EARLY, while viewers are still watching.
+
+    Average Short view duration is only a few seconds, so an ask placed at the end converts nobody.
+    Unlike a spoken outro this costs no runtime, so it does not
+    hurt the completion percentage a Short is ranked on. Returns None when disabled or when the
+    clip is too short for the configured window.
+    """
+    text = (brand.SUBSCRIBE_CUE_TEXT or "").strip()
+    if not text:
+        return None
+    start = max(0.0, brand.SUBSCRIBE_CUE_START)
+    end = min(brand.SUBSCRIBE_CUE_END, duration)
+    if end <= start:
+        return None
+    png = outdir / f"{prefix}-subscribe.png"
+    _render_subscribe_png(text, png, lang)
+    return Overlay(name=png.name, y=max(0, brand.SUBSCRIBE_CUE_Y), start=start, end=end)
+
+
 def build_caption_overlays(
     lines: list[tuple[str, float, float]], outdir: Path, prefix: str, lang: str = "en",
     pos: str = "bottom",
+    frame: tuple[int, int] = (VIDEO_W, VIDEO_H),
+    font_size: int = FONT_SIZE,
+    bottom_margin: int = BOTTOM_MARGIN,
 ) -> list[Overlay]:
+    """Render one transparent PNG per timed line, positioned for a `frame`-sized video.
+
+    Defaults reproduce the 1080x1920 Shorts layout; the full-video pipeline passes a
+    1920x1080 frame with its own margin so lyrics sit correctly in a landscape cut.
+    """
+    frame_w, frame_h = frame
     overlays: list[Overlay] = []
     for k, (text, start, end) in enumerate(lines):
         text = text.strip()
         if not text or end <= start:
             continue
         png = outdir / f"{prefix}-cap-{k}.png"
-        height = _render_png(text, png, lang)
-        y = TOP_MARGIN if pos == "top" else VIDEO_H - height - BOTTOM_MARGIN
+        height = _render_png(text, png, lang, frame_w, font_size)
+        y = TOP_MARGIN if pos == "top" else frame_h - height - bottom_margin
         overlays.append(Overlay(name=png.name, y=max(0, y), start=start, end=end))
     return overlays
