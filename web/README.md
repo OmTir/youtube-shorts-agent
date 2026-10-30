@@ -8,8 +8,8 @@ watch live progress, preview and download the generated 9:16 clips. Nothing leav
 # 1) make sure the Python side is ready (from the repo root):
 #    - venv installed (see ../README.md), ffmpeg on PATH
 #    - ollama server running + model present:
-~/.local/bin/ollama serve          # in its own terminal (if not already running)
-~/.local/bin/ollama pull qwen3:8b   # one time
+ollama serve                       # in its own terminal (if not already running)
+ollama pull llama3.2:3b            # one time (the default; override with OLLAMA_MODEL)
 
 # 2) start the web app (from this web/ folder):
 npm install        # first time only
@@ -32,11 +32,12 @@ Browser renders stepper + progress bar + clip cards
 app/api/clips/[...path]/route.ts  ── serves files from ../output/<job>/clip-N.mp4
 ```
 
-- `pipeline_web.py` (repo root) runs download → transcribe → highlights (qwen3) → cut/reframe/caption,
+- `pipeline_web.py` (repo root) runs download → transcribe → highlights (Ollama) → cut/reframe/caption,
   emitting one JSON object per line. The API route forwards those lines verbatim as SSE `data:` events.
 - Clips are written to `../output/<job-id>/` and served read-only (path-traversal is blocked).
 
 ## Notes
-- Requires the Ollama server to be running and `qwen3:8b` pulled, plus `ffmpeg` on PATH.
-- First run downloads the faster-whisper `base` model (~150 MB) on the Python side.
+- Requires the Ollama server to be running and `llama3.2:3b` pulled (or whatever `OLLAMA_MODEL` names), plus `ffmpeg` on PATH.
+- First run downloads the faster-whisper model on the Python side (`tiny` by default; set `WHISPER_MODEL` for `base`/`small`).
+- This page describes the **Clip from URL** flow. The other five tabs (Create, From script, Animated, Full video, Trending) are covered in the [top-level README](../README.md).
 - This is a local dev tool (`next dev`); it is not hardened for public hosting.

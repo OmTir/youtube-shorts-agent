@@ -97,6 +97,71 @@ bash scripts/comfyui.sh          # start it (opt-in; ~2–4GB RAM, --lowvram)
 `.env`). Generation is ~30–90s per image on an M1 — fine for a handful of scenes. When
 ComfyUI is off, the stock/gradient fallback still produces a video.
 
+## Full-length video from lyrics + audio (`make_fullvideo.py`)
+
+The one **16:9 long-form** pipeline. You supply the audio (a chant, a bhajan, a narration, a
+Suno export) and its lyrics; it builds a 1920x1080 video around the track. Entry:
+`python make_fullvideo.py lyrics.txt --audio input/uploads/chant.mp3 --lang hi`, or the
+**Full video** tab in the web UI. Same NDJSON progress protocol as the other entries.
+
+```
+lyrics ─▶ verse cards ─▶ even-split timings ─▶ burn-in overlays ─┐
+                          (lead offset)                          │
+audio ──▶ ffprobe duration ──────────────────────────────────────┼─▶ final_video.mp4
+                                                                 │   (1920x1080, H264/AAC)
+theme ─▶ N stills ─▶ slow Ken Burns segments ─▶ concat ──────────┘
+        (ComfyUI/Pexels/gradient)   (ffmpeg zoompan)
+```
+
+| Stage      | Function in `make_fullvideo.py` | In → Out                                |
+|------------|--------------------------------|------------------------------------------|
+| Cards      | `parse_verses`                 | lyrics → on-screen blocks (tags dropped) |
+| Timing     | `plan_timings`                 | cards + duration → `(text, start, end)`  |
+| Backgrounds| `build_images`                 | theme → N landscape stills               |
+| Motion     | `build_background`             | stills → one silent full-length bg       |
+| Compose    | `compose`                      | bg + audio + cards → `final_video.mp4`   |
+
+Design notes:
+- **The audio is the master clock** — it is muxed in untouched and never re-encoded in length,
+  so the video always matches the track exactly. `ffprobe` on the upload drives everything.
+- **Lyrics are timed by an even split**, not forced alignment: deterministic, dependency-free,
+  and close enough for a steady-tempo chant. `--lead` skips an instrumental intro, `--tail` an
+  outro. Word-level alignment is a later refinement if pacing turns out uneven.
+- Structure tags (`[Chorus]`, `(Verse 1)`) are stripped — they are directions for a music
+  generator, not lyrics. Blank lines are hard card boundaries so couplets never merge.
+- Captions go through the same Pillow overlay path as the Shorts (this ffmpeg build has **no
+  libass**, so `subtitles=` is unavailable); `captions_overlay` takes a `frame` size and honours
+  embedded newlines so a couplet renders as two rows.
+- Backgrounds dedupe stock photos across the video, so a 10-minute track doesn't show the same
+  Pexels image a dozen times.
+- Hashtags use `clean_hashtags`, **not** `finalize_hashtags` — a long-form upload must not be
+  tagged `#Shorts`.
+
+Uploads land in `input/uploads/` via `POST /api/audio`; `/api/generate?mode=full` refuses any
+`audioPath` outside that directory.
+
+## Branding & publishing (shared across all four modes)
+One brand kit keeps every video looking and sounding the same:
+- **`brand.py`** — single source of truth for fonts, accent colours (yellow/cyan), pacing
+  (`CUT_SECONDS`, `SCENE_MIN/MAX`, `WORDS_PER_SEC`, `MOTION_ZOOM`), the intro-hook style, and the
+  audio-asset folders. `captions_overlay.py`, `thumbnail.py`, and `src/animated/config.py` all read
+  from it, so a change here restyles/re-paces everything.
+- **`copy_style.py`** — shared LLM guidance for U.S.-creator titles, keyword-rich descriptions, and a
+  few searchable hashtags; injected into every mode's prompts. Also derives the 2-4 word thumbnail hook.
+- **`thumbnail.py`** — a vertical 1080×1920 branded cover (subject frame + bold hook), generated as a
+  **downloadable** `thumb.jpg` for the web UI (set it manually on YouTube). It is no longer baked into
+  the video's opening frame — that poster intro was removed.
+- **`audio_branding.py`** — optional ducked music bed (`music/<mood>/`, `music/default/` for create
+  mode) + intro sting (`sfx/intro.*`). No-op when no assets exist, so output never depends on audio.
+- **`trending.py`** — front-end topic sourcer for Create mode (the "Trending 🔥" web tab / `make_short.py
+  --trending`): Google Trends RSS + Google News RSS → a local-LLM U.S.-relevance filter → one clean
+  topic → the existing script→voice→b-roll→edit pipeline. Stdlib only (urllib + xml), no API keys;
+  degrades to an LLM niche pick, then a static topic, so it never blocks.
+- **Publishing** — per-clip upload from the web UI via an extensible platform picker (`/api/upload`
+  dispatches by platform): **`publish_youtube.py`** (direct file upload after OAuth) and
+  **`publish_instagram.py`** (Reels via the Instagram Graph API — fetches the clip from a public URL).
+  See `PUBLISHING.md`.
+
 ## Design principles
 - Each stage is independently runnable and idempotent (skip if output exists).
 - Stages pass explicit file paths + small dataclasses, never hidden state.
