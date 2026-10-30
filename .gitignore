@@ -34,7 +34,15 @@ output/
 # Local TTS voice models (large binaries)
 models/
 
-# OAuth secrets / tokens (publishing)
-client_secret.json
+# OAuth secrets / tokens (publishing) — never commit; a pushed token must be treated as leaked
+client_secret*.json
 .youtube_token.json
+.youtube_schedule_token.json
 .x_token.json
+.*token*.json
+*token*.json
+*.pem
+*.key
+
+# ...but keep the documented template of env var names (no real values)
+!.env.example

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Blocks commits that stage OAuth tokens, client secrets, private keys or real .env files.
+# Enable once per clone:  git config core.hooksPath .githooks
+set -euo pipefail
+
+blocked='(^|/)(\.env|\.env\.(local|production|development)|client_secret[^/]*\.json|[^/]*token[^/]*\.json|[^/]*\.pem|[^/]*\.key)$'
+
+hits=$(git diff --cached --name-only --diff-filter=ACMR | grep -Ei "$blocked" || true)
+if [ -n "$hits" ]; then
+  echo "✗ Commit blocked: these staged files look like secrets:" >&2
+  echo "$hits" | sed 's/^/    /' >&2
+  echo "  Unstage them (git restore --staged <file>) and make sure they are in .gitignore." >&2
+  echo "  If one was already pushed: revoke the credential FIRST, then rewrite history." >&2
+  exit 1
+fi
