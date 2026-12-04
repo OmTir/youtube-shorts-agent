@@ -504,6 +504,9 @@ def write_script(
     # 4.9s, so completion percentage (not length) is what a Short is ranked on.
     data["script_lines"] = _ensure_question_last(data["script_lines"])
     data["script_lines"] = _cap_body_words(data["script_lines"], budget=SCRIPT_WORD_BUDGET)
+    for key in ("title", "description", "thumb_text"):
+        if isinstance(data.get(key), str):
+            data[key] = _strip_stray_escapes(data[key])
 
     # Deterministic native-script cleanup so the TTS voice and captions read identical, clean text.
     if lang in SCRIPT_RULES:
@@ -561,6 +564,14 @@ _LISTING_SCHEMA = {
 }
 
 
+def _strip_stray_escapes(text: str) -> str:
+    """Drop a backslash the model put before a quote (`McDonald\\'s` -> `McDonald's`).
+
+    A doubled-escaped quote is valid JSON, so it parses to a literal backslash and would be
+    published verbatim in the title/description. Only `\\'` and `\\"` are touched."""
+    return text.replace("\\'", "'").replace('\\"', '"')
+
+
 def derive_listing(narration: str, lang: str) -> dict:
     """One best-effort call for the whole listing: a catchy title + one-line description + hashtags
     (all in the target language) plus 4 English b-roll keywords. Folding these into a single call
@@ -584,7 +595,12 @@ def derive_listing(narration: str, lang: str) -> dict:
         "\n\nScript:\n" + narration[:1200]
     )
     out = _ollama_generate(prompt, _LISTING_SCHEMA, 0.5, model=model)
-    return out or {}
+    if not out:
+        return {}
+    for key in ("title", "description", "thumb_text"):
+        if isinstance(out.get(key), str):
+            out[key] = _strip_stray_escapes(out[key])
+    return out
 
 
 def _script_lang(text: str) -> str:

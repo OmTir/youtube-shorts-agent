@@ -44,3 +44,34 @@ def test_real_narration_is_kept_verbatim():
 def test_plain_script_is_unchanged():
     plain = "First sentence here.\nSecond sentence here."
     assert make_short._clean_script_markup(plain) == plain
+
+
+# --- stray escape characters in model-written listing text --------------------------------- #
+# Real failure: the model returned the description with a doubled-escaped apostrophe
+# ("McDonald\\'s"), which is valid JSON, so it parsed to a literal backslash + apostrophe and the
+# backslash was uploaded to YouTube verbatim.
+
+def test_strip_stray_escapes_removes_backslash_before_quotes():
+    assert make_short._strip_stray_escapes("at McDonald\\'s today") == "at McDonald's today"
+    assert make_short._strip_stray_escapes('say \\"hi\\"') == 'say "hi"'
+
+
+def test_strip_stray_escapes_leaves_clean_text_alone():
+    text = "Costco's hot dog, 50% off - C:\\path stays"
+    assert make_short._strip_stray_escapes(text) == text
+
+
+def test_derive_listing_strips_stray_backslashes(monkeypatch):
+    reply = {
+        "title": "McDonald\\'s Just Launched Budget Meal Deals",
+        "description": "New budget-friendly meal deals at McDonald\\'s.",
+        "hashtags": ["#McDonalds"],
+        "thumb_text": "McDonald\\'s DEALS",
+        "broll_queries": ["fast food burger"],
+    }
+    monkeypatch.setattr(make_short, "_ollama_generate", lambda *a, **k: dict(reply))
+    out = make_short.derive_listing("A short script about McDonald's.", "en")
+    for key in ("title", "description", "thumb_text"):
+        assert "\\" not in out[key], f"{key} still has a stray backslash: {out[key]!r}"
+    assert out["description"] == "New budget-friendly meal deals at McDonald's."
+    assert out["hashtags"] == ["#McDonalds"]
