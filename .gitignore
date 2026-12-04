@@ -46,3 +46,8 @@ client_secret*.json
 
 # ...but keep the documented template of env var names (no real values)
 !.env.example
+
+# Claude Code config: kept locally, never pushed
+.claude/
+CLAUDE.md
+CLAUDE.local.md
